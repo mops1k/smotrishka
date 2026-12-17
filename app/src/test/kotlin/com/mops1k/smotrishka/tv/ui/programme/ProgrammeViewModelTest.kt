@@ -98,7 +98,6 @@ class ProgrammeViewModelTest {
 
     private fun viewModel(channelId: String) = ProgrammeViewModel(
         catalogStore = catalogStore,
-        epgMatcher = EpgMatcher(),
         settingsStore = PlayerSettingsStore(dataStore),
         clock = Clock.fixed(now, ZoneOffset.UTC),
         epgProvider = EpgProvider(

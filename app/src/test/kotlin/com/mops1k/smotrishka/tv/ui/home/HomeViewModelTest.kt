@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import com.google.common.truth.Truth.assertThat
 import com.mops1k.smotrishka.tv.core.data.CatalogStore
 import com.mops1k.smotrishka.tv.core.data.ChannelEpgStore
+import com.mops1k.smotrishka.tv.core.data.EpgImportTracker
 import com.mops1k.smotrishka.tv.core.data.EpgProvider
 import com.mops1k.smotrishka.tv.core.data.EpgStore
 import com.mops1k.smotrishka.tv.core.data.SearchRepository
@@ -73,6 +74,7 @@ class HomeViewModelTest {
     private lateinit var syncStatusStore: SyncStatusStore
     private lateinit var settingsScope: CoroutineScope
     private lateinit var watchNextSync: RecordingWatchNextSync
+    private lateinit var importTracker: EpgImportTracker
     private lateinit var mainDispatcher: TestDispatcher
 
     private val now: Instant = Instant.parse("2026-11-02T20:00:00Z")
@@ -87,13 +89,21 @@ class HomeViewModelTest {
         settleDispatchers()
         mainDispatcher = UnconfinedTestDispatcher()
         Dispatchers.setMain(mainDispatcher)
+        // Исполнители Room — прямые, а не фоновые: запросы завершаются в том же потоке,
+        // и тест не гоняется с реальными потоками ввода-вывода (флейк CI 11.11.2026).
         database = Room.inMemoryDatabaseBuilder(
             ApplicationProvider.getApplicationContext(),
             SmotrishkaDatabase::class.java,
-        ).build()
+        )
+            .allowMainThreadQueries()
+            .setQueryExecutor { it.run() }
+            .setTransactionExecutor { it.run() }
+            .build()
         catalogStore = CatalogStore(database)
         epgStore = EpgStore(database)
-        settingsScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        // DataStore живёт на том же планировщике, что и виртуальные часы теста: запись и чтение
+        // настроек дожидаются advanceUntilIdle, без реальных ожиданий (флейк CI 11.11.2026).
+        settingsScope = CoroutineScope(UnconfinedTestDispatcher(mainDispatcher.scheduler) + SupervisorJob())
         val dataStore = PreferenceDataStoreFactory.create(scope = settingsScope) {
             File(tempFolder.root, "home.preferences_pb")
         }
@@ -102,6 +112,7 @@ class HomeViewModelTest {
         settingsStore = PlayerSettingsStore(dataStore)
         syncStatusStore = SyncStatusStore(dataStore)
         watchNextSync = RecordingWatchNextSync()
+        importTracker = EpgImportTracker(database.epgImportDao())
     }
 
     @After
@@ -151,6 +162,7 @@ class HomeViewModelTest {
             epgStore = epgStore,
             settingsStore = settingsStore,
         ),
+        importTracker = importTracker,
     ).also { viewModels += it }
 
     /** Связи каналов с гидом: на них же опирается лента «Сейчас идёт». */
@@ -178,6 +190,7 @@ class HomeViewModelTest {
                     com.mops1k.smotrishka.tv.core.data.HttpBytesClient(okhttp3.OkHttpClient()),
                 ),
                 settings = settingsStore,
+                importTracker = importTracker,
             ),
         )
     }
@@ -217,6 +230,23 @@ class HomeViewModelTest {
         val state = viewModel().state.first { it !is HomeUiState.Loading }
 
         assertThat(state).isEqualTo(HomeUiState.Empty)
+    }
+
+    @Test
+    fun `во время импорта гида передача без программы показывается многоточием`() = runTest {
+        playlist()
+        val vm = viewModel()
+        vm.state.first { it is HomeUiState.Content && !it.epgPending }
+
+        importTracker.start("http://example.test/epg.xml", now.toEpochMilli())
+        advanceUntilIdle()
+        val during = vm.state.first { it is HomeUiState.Content && it.epgPending }
+        assertThat(during).isInstanceOf(HomeUiState.Content::class.java)
+
+        importTracker.finish("http://example.test/epg.xml")
+        advanceUntilIdle()
+        val after = vm.state.first { it is HomeUiState.Content && !it.epgPending }
+        assertThat(after).isInstanceOf(HomeUiState.Content::class.java)
     }
 
     @Test

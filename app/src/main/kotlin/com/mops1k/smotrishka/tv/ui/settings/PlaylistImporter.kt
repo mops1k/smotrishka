@@ -110,7 +110,9 @@ class PlaylistImporter @Inject constructor(
         // гиды пользователя из настроек — у них тот же путь, что у фонового обновления.
         val epgUrl = playlist.epgUrl?.takeIf { it.isNotBlank() }
         Log.d("SmotrishkaSync", "import epg source=$epgUrl")
-        val result = catalogUpdater.updateEpgOnly(epgUrl)
+        // Даже если гид с этим адресом уже свежий, у нового плейлиста другой набор каналов:
+        // перекачиваем его заново, но старую программу не стираем до загрузки новой.
+        val result = catalogUpdater.updateEpgOnly(epgUrl, forceRefresh = true)
         Log.d("SmotrishkaSync", "import epg result=$result")
 
         _status.value = when (result) {

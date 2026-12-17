@@ -10,6 +10,10 @@ import dagger.assisted.AssistedInject
 /**
  * Фоновая синхронизация: источник → каталог → программа передач.
  *
+ * Обычный запуск обновляет всё. Задача гида приходит с режимом [MODE_GUIDE] и обновляет
+ * только программу передач, не заменяя каталог: иначе плановое обновление гида за час до
+ * конца покрытия лишний раз перечитывало бы плейлист и перестраивало список каналов.
+ *
  * Успешный и частичный результат считаются успехом (данные обновились или каталог
  * остался рабочим), а полный сбой повторяется несколько раз с экспоненциальной паузой
  * силами WorkManager, чтобы не бить по серверу провайдера.
@@ -29,8 +33,10 @@ class CatalogSyncWorker @AssistedInject constructor(
 
     override suspend fun doWork(): Result {
         val source = sourceRepository.active() ?: return Result.success()
+        val guideOnly = inputData.getString(KEY_MODE) == MODE_GUIDE
+        val result = if (guideOnly) updater.updateGuide(source) else updater.update(source)
 
-        return when (val result = updater.update(source)) {
+        return when (result) {
             is UpdateResult.Success -> {
                 statusStore.save(result, System.currentTimeMillis())
                 Result.success()
@@ -48,7 +54,16 @@ class CatalogSyncWorker @AssistedInject constructor(
         }
     }
 
-    private companion object {
-        const val MAX_ATTEMPTS = 3
+    companion object {
+        /** Ключ режима в входных данных задачи. */
+        const val KEY_MODE = "mode"
+
+        /** Полный проход: каталог и программа передач. */
+        const val MODE_FULL = "full"
+
+        /** Только программа передач: каталог не трогаем. */
+        const val MODE_GUIDE = "guide"
+
+        private const val MAX_ATTEMPTS = 3
     }
 }

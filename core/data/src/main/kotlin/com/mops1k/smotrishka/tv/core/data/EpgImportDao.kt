@@ -18,6 +18,10 @@ interface EpgImportDao {
     @Query("SELECT * FROM epg_imports WHERE source = :source")
     suspend fun bySource(source: String): EpgImportEntity?
 
+    /** Число импортов, которые идут прямо сейчас: по нему экран показывает многоточие. */
+    @Query("SELECT COUNT(*) FROM epg_imports WHERE running = 1")
+    fun observeRunningCount(): kotlinx.coroutines.flow.Flow<Int>
+
     /** Сохраняет состояние. */
     @Upsert
     suspend fun upsert(entity: EpgImportEntity)

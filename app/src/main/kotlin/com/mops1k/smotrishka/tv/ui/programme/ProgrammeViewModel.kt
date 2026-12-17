@@ -7,7 +7,6 @@ import com.mops1k.smotrishka.tv.core.data.CatalogStore
 import com.mops1k.smotrishka.tv.core.data.EpgProvider
 import com.mops1k.smotrishka.tv.core.data.PlayerSettingsStore
 import com.mops1k.smotrishka.tv.core.model.ChannelId
-import com.mops1k.smotrishka.tv.core.playlist.EpgMatcher
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -23,14 +22,12 @@ import javax.inject.Inject
  *
  * @param catalogStore каталог каналов;
  * @param epgProvider единственный вход к телепрограмме;
- * @param epgMatcher сопоставление канала с EPG;
  * @param clock текущее время (подменяется в тестах);
  * @param savedStateHandle аргументы навигации (id канала).
  */
 @HiltViewModel
 class ProgrammeViewModel @Inject constructor(
     private val catalogStore: CatalogStore,
-    private val epgMatcher: EpgMatcher,
     private val settingsStore: PlayerSettingsStore,
     private val clock: Clock,
     private val epgProvider: EpgProvider,
@@ -62,22 +59,22 @@ class ProgrammeViewModel @Inject constructor(
         val channel = catalogStore.playlist().channels.firstOrNull { it.id == ChannelId(channelId) }
             ?: return@runCatching ProgrammeUiState.Error("Канал не найден в плейлисте")
 
-        // Общий порядок поиска гида с проверкой подмены источника: привязанный гид, у которого
-        // нет свежих передач, уступает одноимённому только при совпадающей сетке.
-        val epgId = runCatching { epgProvider.epgId(channel, clock.instant()) }.getOrNull()
-            ?: return@runCatching ProgrammeUiState.Error("Для этого канала нет программы передач")
-
         val now = clock.instant()
         val depthHours = settingsStore.archiveDepthHours.first()
         // Список программы показывает передачи на всю глубину архива, а не только сутки назад.
-        val backHours = maxOf(BACK_HOURS, depthHours.toLong())
+        val backHours = maxOf(EpgProvider.SCHEDULE_BACK_HOURS, depthHours.toLong())
         // Гид, сдвиг и окно — один вход провайдера: экран не считает их сам.
         val programmes = epgProvider.schedule(
             channel = channel,
             from = now.minus(backHours, ChronoUnit.HOURS),
-            to = now.plus(FORWARD_HOURS, ChronoUnit.HOURS),
+            to = now.plus(EpgProvider.SCHEDULE_FORWARD_HOURS, ChronoUnit.HOURS),
             now = now,
         )
+        // Связь канала с гидом и его передачи разрешает один вход провайдера: отдельный
+        // предварительный epgId не нужен, пустой список и есть отсутствие программы.
+        if (programmes.isEmpty()) {
+            return@runCatching ProgrammeUiState.Error("Для этого канала нет программы передач")
+        }
 
         ProgrammeUiState.Content(
             channelId = channel.id,
@@ -106,8 +103,5 @@ class ProgrammeViewModel @Inject constructor(
     companion object {
         /** Имя аргумента навигации с id канала. */
         const val ARG_CHANNEL_ID = "channelId"
-
-        private const val BACK_HOURS = 12L
-        private const val FORWARD_HOURS = 24L
     }
 }

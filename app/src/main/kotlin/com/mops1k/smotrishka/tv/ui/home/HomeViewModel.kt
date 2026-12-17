@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.mops1k.smotrishka.tv.core.data.CatalogStore
 import com.mops1k.smotrishka.tv.core.data.ChannelEpgStore
 import com.mops1k.smotrishka.tv.core.data.EpgProvider
+import com.mops1k.smotrishka.tv.core.data.EpgImportTracker
 import com.mops1k.smotrishka.tv.core.data.FavoritesStore
 import com.mops1k.smotrishka.tv.core.data.PlayerSettingsStore
 import com.mops1k.smotrishka.tv.core.data.RecentChannelsStore
@@ -56,7 +57,8 @@ import javax.inject.Inject
  * @param syncStatusStore время последней синхронизации;
  * @param clock текущее время (подменяется в тестах);
  * @param epgUpdater фоновая догрузка программы передач;
- * @param searchRepository полнотекстовый поиск по каталогу и передачам.
+ * @param searchRepository полнотекстовый поиск по каталогу и передачам;
+ * @param importTracker учёт идущих импортов гида.
  */
 @HiltViewModel
 class HomeViewModel @Inject constructor(
@@ -71,6 +73,7 @@ class HomeViewModel @Inject constructor(
     private val searchRepository: SearchRepository,
     private val watchNextSync: WatchNextSync,
     private val epgProvider: EpgProvider,
+    private val importTracker: EpgImportTracker,
 ) : ViewModel() {
 
     /** Фоновая догрузка программы передач: каналы уже доступны, гид приходит позже. */
@@ -107,6 +110,9 @@ class HomeViewModel @Inject constructor(
     /** Ручной сдвиг гида по каналам, часы: у части каналов провайдер отдаёт сетку со сдвигом. */
     private var epgShifts: Map<String, Int> = emptyMap()
 
+    /** Идёт ли сейчас импорт гида: пока идёт, у канала без передачи показываем многоточие. */
+    private var epgImportRunning: Boolean = false
+
     // Общее смещение гида: применяется к каналам без своего сдвига.
     private var globalEpgShift: Int = 0
 
@@ -138,6 +144,9 @@ class HomeViewModel @Inject constructor(
     // параллельных проходов держали экран в «Загружаем каналы…».
     private var refreshJob: Job? = null
 
+    /** Лёгкое обновление «сейчас» только по видимому списку: не пересобирает каталог. */
+    private var nowJob: Job? = null
+
     /**
      * Экран списка сейчас на виду.
      *
@@ -154,14 +163,8 @@ class HomeViewModel @Inject constructor(
      */
     private var confirmedVideoChannelId: ChannelId? = null
 
-    private var matchedCatalogSize: Int = -1
-    private var matchedEpgSize: Int = -1
-
     /** Каналы последней загрузки: фильтрация идёт из них, без чтения базы. */
     private var allChannels: List<ChannelUi> = emptyList()
-
-    /** Сопоставление каналов с EPG из последней загрузки. */
-    private var epgMatches: Map<ChannelId, String> = emptyMap()
 
     /** Избранные каналы. */
     private var favorites: Set<String> = emptySet()
@@ -200,6 +203,20 @@ class HomeViewModel @Inject constructor(
             epgUpdater.state.collect { state ->
                 if (state is EpgUpdateState.Done || state is EpgUpdateState.Failed) {
                     refresh(force = true)
+                }
+            }
+        }
+        // Пока гид пишется, «Программы нет» — неправда: передачи ещё могут появиться.
+        // Поток идёт из учёта импортов, поэтому работает и для фоновой синхронизации,
+        // а не только для догрузки, запущенной из онбординга.
+        viewModelScope.launch {
+            importTracker.running.collect { running ->
+                epgImportRunning = running
+                val content = _state.value
+                if (content is HomeUiState.Content) {
+                    _state.value = content.copy(
+                        epgPending = running || allChannels.isEmpty(),
+                    )
                 }
             }
         }
@@ -527,11 +544,70 @@ class HomeViewModel @Inject constructor(
         val current = _state.value
         if (current !is HomeUiState.Content) return
         val now = clock.instant()
-        if (current.channels.any { it.nowEnd?.isBefore(now) == true }) {
-            viewModelScope.launch { _state.value = buildState() }
-        } else {
+        val programmeEnded = current.channels.any { it.nowEnd?.isBefore(now) == true } ||
+            current.previewChannel?.nowEnd?.isBefore(now) == true
+        if (!programmeEnded) {
             _state.value = current.copy(now = now)
+            return
         }
+        // Передача сменилась: обновляем только видимый список и карточку, а не весь каталог.
+        nowJob?.cancel()
+        nowJob = viewModelScope.launch { refreshNow(current, now) }
+    }
+
+    /**
+     * Лёгкое обновление «сейчас» по видимому списку и карточке.
+     *
+     * Полный проход [buildState] перечитывает каталог и все передачи — по тику это было
+     * слишком дорого. Проход по событиям (импорт гида, смена сдвигов, возврат на экран)
+     * по-прежнему делает полную пересборку.
+     *
+     * @param shown состояние на момент тика: из него берутся видимые каналы;
+     * @param now момент, на который считаются передачи.
+     */
+    private suspend fun refreshNow(shown: HomeUiState.Content, now: Instant) {
+        val requested = (shown.channels + listOfNotNull(shown.previewChannel))
+            .map { it.channel }
+            .distinctBy { it.id }
+        if (requested.isEmpty()) return
+        val programmes = withTimeoutOrNull(EPG_READ_TIMEOUT_MS) {
+            epgProvider.current(
+                channels = requested,
+                now = now,
+                backHours = WINDOW_BACK_HOURS,
+                forwardHours = WINDOW_FORWARD_HOURS,
+            )
+        }.orEmpty()
+        if (!screenVisible) return
+        val latest = _state.value as? HomeUiState.Content ?: return
+        if (programmes.isEmpty()) {
+            // Не обнуляем показанные названия, если гид не ответил.
+            _state.value = latest.copy(now = now)
+            return
+        }
+        fun ChannelUi.updated(): ChannelUi {
+            val programme = programmes[channel.id] ?: return this
+            return copy(
+                nowTitle = programme.title,
+                nextTitle = programme.nextTitle,
+                nowDescription = programme.description,
+                nowStart = programme.start,
+                nowEnd = programme.end,
+            )
+        }
+        allChannels = allChannels.map { it.updated() }
+        val preview = latest.previewChannel?.updated()
+        val schedule = if (latest.programmeOpen && preview != null) {
+            scheduleFor(preview.channel)
+        } else {
+            latest.schedule
+        }
+        _state.value = latest.copy(
+            now = now,
+            channels = latest.channels.map { it.updated() },
+            previewChannel = preview,
+            schedule = schedule,
+        )
     }
 
     /**
@@ -551,11 +627,15 @@ class HomeViewModel @Inject constructor(
         if (screenVisible == visible) return
         screenVisible = visible
         // Возврат на экран: сразу показываем актуальную передачу, не дожидаясь тика.
-        if (visible) refresh(force = true)
+        if (visible) refresh(force = true) else {
+            nowJob?.cancel()
+            refreshJob?.cancel()
+        }
     }
 
     fun refresh(force: Boolean = false) {
         refreshJob?.cancel()
+        nowJob?.cancel()
         // Плеер перекрыл список: ничего не пересчитываем, вернёмся — пересчитаем.
         if (!screenVisible) return
         refreshJob = viewModelScope.launch {
@@ -752,8 +832,8 @@ class HomeViewModel @Inject constructor(
         // Сдвиг гида и окно считает провайдер — тот же вход, что у списка каналов и плеера.
         val programmes = epgProvider.schedule(
             channel = channel,
-            from = now.minus(SCHEDULE_BACK_HOURS, ChronoUnit.HOURS),
-            to = now.plus(SCHEDULE_FORWARD_HOURS, ChronoUnit.HOURS),
+            from = now.minus(EpgProvider.SCHEDULE_BACK_HOURS, ChronoUnit.HOURS),
+            to = now.plus(EpgProvider.SCHEDULE_FORWARD_HOURS, ChronoUnit.HOURS),
             now = now,
         )
         return ProgrammeRows.build(
@@ -762,17 +842,6 @@ class HomeViewModel @Inject constructor(
             channelHasArchive = channel.hasArchive(),
         )
     }
-
-    /**
-     * Сдвиг гида канала в часах.
-     *
-     * Свой сдвиг канала важнее общего (решение Александра 09.11.2026): общий нужен, когда
-     * провайдер отдаёт всю сетку в чужом поясе, а поканальный — для отдельных каналов.
-     */
-    private fun shiftHours(channelId: String): Int = epgShifts[channelId] ?: globalEpgShift
-
-    /** Сдвиг гида канала в секундах (положительный — сетка «отстаёт» от эфира). */
-    private fun secondsShift(channel: Channel): Long = shiftHours(channel.id.value).toLong() * 60L * 60L
 
     /**
      * Задаёт сдвиг гида для текущего канала карточки.
@@ -853,8 +922,6 @@ class HomeViewModel @Inject constructor(
         }
 
         val now = clock.instant()
-        val windowFrom = now.minus(WINDOW_BACK_HOURS, ChronoUnit.HOURS)
-        val windowTo = now.plus(WINDOW_FORWARD_HOURS, ChronoUnit.HOURS)
         if (!withEpg) {
             // Быстрый проход: каналы без программы передач — список рисуется сразу.
             // Многоточие нужно только когда показать ещё нечего.
@@ -862,52 +929,36 @@ class HomeViewModel @Inject constructor(
                 playlist = playlist,
                 channels = playlist.channels.map { ChannelUi(it, null, null) },
                 now = now,
-                epgPending = allChannels.isEmpty(),
+                epgPending = allChannels.isEmpty() || epgImportRunning,
             )
         }
 
-        // Связи каналов с гидом уже сохранены в базе: не читаем 3147 каналов гида
-        // и не сопоставляем названия на каждом открытии экрана.
-        val stored = withTimeoutOrNull(EPG_READ_TIMEOUT_MS) { channelEpgStore.links() }.orEmpty()
-        if (stored.isEmpty()) {
-            mark("связи с гидом пусты — показываем каналы, гид догрузится")
-            // Первый запуск после обновления: собираем связи в фоне и перестраиваем экран.
-            viewModelScope.launch {
-                runCatching { channelEpgStore.rebuild(playlist.channels) }
-                refresh(force = true)
-            }
-            return buildContent(
-                playlist = playlist,
-                channels = playlist.channels.map { ChannelUi(it, null, null) },
-                now = now,
-                epgPending = true,
-            )
-        }
-        mark("связи с гидом ${stored.size}")
-        // Единый порядок поиска гида для всех экранов: сохранённая связь → epgId канала →
-        // сопоставление по названию (EpgProvider). Иначе список показывал «Программы нет»
-        // там, где программа есть и видна в оверлее телепрограммы (замечание 09.11.2026).
-        // Свежие каналы гида нужны, чтобы привязанный, но переставший обновляться источник
-        // уступал одноимённому каналу другого гида (случай «4Ever Drama HD UA»).
-        val links = runCatching {
-            epgProvider.links(playlist.channels, stored, now)
-        }.getOrDefault(stored)
+        // Связи и логотипы каналов с гидом — через провайдера: он читает сохранённые
+        // связи, кэширует выбор и собирает иконки в одном месте для всех экранов
+        // (правило Александра 09.11.2026).
+        val links = withContext(Dispatchers.Default) {
+            runCatching {
+                withTimeoutOrNull(EPG_READ_TIMEOUT_MS) {
+                    epgProvider.links(playlist.channels, now)
+                }
+            }.getOrNull()
+        }.orEmpty()
+        mark("связи с гидом ${links.size}")
         // У каталога провайдера часто нет адресов логотипов, а в гиде они есть.
-        // Подставляем иконку гида тем каналам, у которых своего логотипа нет.
-        val channelsNeedingIcon = playlist.channels.filter { it.logoUrl.isNullOrBlank() }
-        val epgIds = channelsNeedingIcon.mapNotNull { links[it.id] }.toSet()
-        val icons = epgProvider.epgIcons(epgIds)
+        val icons = withContext(Dispatchers.Default) {
+            runCatching { epgProvider.logos(playlist.channels, links) }.getOrDefault(emptyMap())
+        }
         android.util.Log.d(
             "SmotrishkaHome",
             "логотипы: своих=${playlist.channels.count { !it.logoUrl.isNullOrBlank() }} " +
-                "без=${channelsNeedingIcon.size} связанных=${epgIds.size} из гида=${icons.size}",
+                "из гида=${icons.size}",
         )
         val catalogWithIcons = if (icons.isEmpty()) {
             playlist.channels
         } else {
             playlist.channels.map { channel ->
                 if (channel.logoUrl.isNullOrBlank()) {
-                    val icon = links[channel.id]?.let { icons[it] }
+                    val icon = icons[channel.id]
                     if (icon != null) channel.copy(logoUrl = icon) else channel
                 } else {
                     channel
@@ -925,7 +976,9 @@ class HomeViewModel @Inject constructor(
                 epgProvider.current(
                     channels = playlist.channels,
                     now = now,
-                    links = links,
+                    // Пустая карта — не «связей нет», а возможный сбой чтения: пусть
+                    // провайдер попробует разрешить связи сам, а не теряет сопоставление.
+                    links = links.takeIf { it.isNotEmpty() },
                     backHours = WINDOW_BACK_HOURS,
                     forwardHours = WINDOW_FORWARD_HOURS,
                 )
@@ -948,7 +1001,7 @@ class HomeViewModel @Inject constructor(
                 // Гид не ответил вовремя: если передачи уже показаны, оставляем их как есть.
                 // Многоточие на экране — это видимый «провал» (замечание Александра
                 // 09.11.2026): обновление должно проходить незаметно.
-                epgPending = allChannels.isEmpty(),
+                epgPending = allChannels.isEmpty() || epgImportRunning,
             )
         }
         mark("передачи ${programmes.size}")
@@ -979,7 +1032,13 @@ class HomeViewModel @Inject constructor(
             }
         }
 
-        return buildContent(playlist, withProgramme, now, categories)
+        return buildContent(
+            playlist = playlist,
+            channels = withProgramme,
+            now = now,
+            preparedCategories = categories,
+            epgPending = epgImportRunning,
+        )
     }
 
     /**
@@ -1081,8 +1140,6 @@ class HomeViewModel @Inject constructor(
         // в таймаут — все каналы показывались как «Программы нет» (замер 05.11.2026).
         const val WINDOW_BACK_HOURS = 1L
         const val WINDOW_FORWARD_HOURS = 6L
-        const val SCHEDULE_BACK_HOURS = 12L
-        const val SCHEDULE_FORWARD_HOURS = 24L
         const val STOP_TIMEOUT_MS = 5_000L
 
         /** Сколько ждём гид, прежде чем показать каналы без передач. */

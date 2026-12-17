@@ -3,6 +3,7 @@ package com.mops1k.smotrishka.tv.core.data
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.google.common.truth.Truth.assertThat
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Before
@@ -68,6 +69,32 @@ class EpgImportTrackerTest {
 
         assertThat(tracker.isUnfinished(url)).isTrue()
         assertThat(tracker.unfinished().single().running).isFalse()
+    }
+
+    @Test
+    fun `устаревшие записи удаляются, активные остаются`() = runTest {
+        tracker.start("http://old.test/guide.xml.gz", now = 1_000)
+        tracker.start(url, now = 1_000)
+
+        val removed = tracker.discardExcept(setOf(url))
+
+        assertThat(removed).isEqualTo(1)
+        assertThat(tracker.isUnfinished(url)).isTrue()
+        assertThat(tracker.isUnfinished("http://old.test/guide.xml.gz")).isFalse()
+    }
+
+    @Test
+    fun `поток импорта различает идущую и оборванную загрузку`() = runTest {
+        assertThat(tracker.running.first()).isFalse()
+
+        tracker.start(url, now = 1_000)
+        assertThat(tracker.running.first()).isTrue()
+
+        tracker.interrupted(url, now = 2_000)
+        assertThat(tracker.running.first()).isFalse()
+
+        tracker.finish(url)
+        assertThat(tracker.running.first()).isFalse()
     }
 
     @Test

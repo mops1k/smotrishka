@@ -3,6 +3,7 @@ package com.mops1k.smotrishka.tv.core.data
 import com.mops1k.smotrishka.tv.core.model.Channel
 import com.mops1k.smotrishka.tv.core.model.ChannelId
 import com.mops1k.smotrishka.tv.core.playlist.EpgMatcher
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -20,6 +21,16 @@ class ChannelEpgStore @Inject constructor(
     private val epgMatcher: EpgMatcher,
 ) {
 
+    private val revisionCounter = AtomicLong(0)
+
+    /**
+     * Версия сохранённых связей в пределах процесса.
+     *
+     * Меняется после пересборки; кэш выбранных гидов в [EpgProvider] сверяет её,
+     * чтобы не отдавать старое соответствие после обновления каталога.
+     */
+    val revision: Long get() = revisionCounter.get()
+
     /**
      * Пересобирает связи по текущему каталогу.
      *
@@ -35,6 +46,7 @@ class ChannelEpgStore @Inject constructor(
         }
         dao.clear()
         if (links.isNotEmpty()) dao.insertAll(links)
+        revisionCounter.incrementAndGet()
         return links.size
     }
 

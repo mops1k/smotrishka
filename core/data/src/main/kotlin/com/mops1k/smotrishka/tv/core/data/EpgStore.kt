@@ -6,6 +6,7 @@ import com.mops1k.smotrishka.tv.core.model.EpgChannel
 import com.mops1k.smotrishka.tv.core.model.Programme
 import java.time.Instant
 import java.time.temporal.ChronoUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Программа передач в Room.
@@ -25,6 +26,16 @@ class EpgStore(
 
     private val dao: EpgDao get() = database.epgDao()
 
+    private val revisionCounter = AtomicLong(0)
+
+    /**
+     * Версия содержимого гида в пределах процесса.
+     *
+     * Растёт после каждой записи в базу. Нужна кэшам провайдера: они сверяют ревизию
+     * вместо перечитывания тысяч каналов и передач на каждый экран.
+     */
+    val revision: Long get() = revisionCounter.get()
+
     /** Число передач в базе: поток обновляется после каждой записи гида. */
     val programmeCount: kotlinx.coroutines.flow.Flow<Int> = dao.observeProgrammeCount()
 
@@ -40,6 +51,7 @@ class EpgStore(
             dao.insertChannels(epg.channels.map(mapper::toEntity))
             dao.insertProgrammes(epg.programmes.map(mapper::toEntity))
         }
+        markChanged()
     }
 
     /**
@@ -61,6 +73,7 @@ class EpgStore(
             fillDescriptions(entities)
             added = (dao.countProgrammes() - before).toInt().coerceAtLeast(0)
         }
+        markChanged()
         return added
     }
 
@@ -85,6 +98,7 @@ class EpgStore(
                 added = (dao.countProgrammes() - before).toInt().coerceAtLeast(0)
             }
         }
+        markChanged()
         return added
     }
 
@@ -119,6 +133,7 @@ class EpgStore(
             dao.deleteProgrammes()
             dao.deleteChannels()
         }
+        markChanged()
     }
 
     /**
@@ -174,6 +189,53 @@ class EpgStore(
             .mapValues { (_, programmes) -> programmes.withoutGuideDuplicates() }
 
     /**
+     * Текущая и следующая передача каждого канала — без чтения всего окна.
+     *
+     * Возвращает время ещё в сетке гида: сдвиг канала применяет [EpgProvider].
+     *
+     * @param at момент «сейчас» в времени гида;
+     * @param backHours сколько часов назад искать текущую передачу;
+     * @param nextUntil до какого момента искать следующую передачу.
+     */
+    suspend fun currentProgrammes(
+        at: Instant,
+        backHours: Long,
+        nextUntil: Instant,
+    ): Map<String, CurrentGuideProgramme> {
+        val fromAt = at.minus(
+            maxOf(backHours, 0L) + PROGRAMME_MAX_HOURS,
+            ChronoUnit.HOURS,
+        ).toEpochMilli()
+        val rows = dao.currentProgrammes(
+            at = at.toEpochMilli(),
+            fromAt = fromAt,
+            nextUntil = nextUntil.toEpochMilli(),
+        )
+        return rows.groupBy { it.channelId }.mapNotNull { (channelId, channelRows) ->
+            val programmes = channelRows.map { row ->
+                Programme(
+                    channelId = row.channelId,
+                    title = row.title,
+                    description = row.description,
+                    start = Instant.ofEpochMilli(row.startAt),
+                    end = Instant.ofEpochMilli(row.endAt),
+                )
+            }.withoutGuideDuplicates()
+            val current = programmes.firstOrNull {
+                !it.start.isAfter(at) && it.end.isAfter(at)
+            } ?: return@mapNotNull null
+            channelId to CurrentGuideProgramme(
+                channelId = channelId,
+                title = current.title,
+                description = current.description,
+                start = current.start,
+                end = current.end,
+                nextTitle = channelRows.first().nextTitle,
+            )
+        }.toMap()
+    }
+
+    /**
      * До какого момента гид покрывает эфир.
      *
      * По этому времени планируется обновление: гид обновляется за час до конца покрытия,
@@ -201,6 +263,14 @@ class EpgStore(
     suspend fun epgChannels(): List<EpgChannel> = dao.channels().map(mapper::toModel)
 
     /**
+     * Канал гида по идентификатору.
+     *
+     * @param id идентификатор канала гида;
+     * @return канал или `null`, если такого канала нет.
+     */
+    suspend fun epgChannel(id: String): EpgChannel? = dao.channel(id)?.let(mapper::toModel)
+
+    /**
      * Сколько разных каналов имеют передачи в интервале.
      *
      * @param from начало интервала;
@@ -219,7 +289,11 @@ class EpgStore(
      * @param to конец интервала.
      */
     suspend fun coveredChannelIds(from: Instant, to: Instant): Set<String> =
-        dao.coveredChannelIds(from.toEpochMilli(), to.toEpochMilli()).toSet()
+        dao.coveredChannelIds(
+            fromAt = from.toEpochMilli(),
+            toAt = to.toEpochMilli(),
+            startFrom = from.minus(PROGRAMME_MAX_HOURS, ChronoUnit.HOURS).toEpochMilli(),
+        ).toSet()
 
     /**
      * Каналы гида со свежими передачами вокруг момента.
@@ -269,6 +343,27 @@ class EpgStore(
         dao.currentTitle(channelId, at.toEpochMilli())
 
     /**
+     * Каналы гида, у которых в момент идёт настоящая передача (не заглушка).
+     *
+     * Один запрос на весь гид: выбор свежего источника больше не делает отдельный
+     * запрос на каждый канал каталога.
+     *
+     * @param now текущий момент;
+     * @return идентификаторы каналов гида с настоящей передачей.
+     */
+    suspend fun realCurrentChannelIds(now: Instant): Set<String> {
+        val at = now.toEpochMilli()
+        return dao.currentTitles(
+            at = at,
+            fromAt = now.minus(PROGRAMME_MAX_HOURS, ChronoUnit.HOURS).toEpochMilli(),
+        )
+            .asSequence()
+            .filterNot { EpgPlaceholders.isPlaceholder(it.title) }
+            .map { it.channelId }
+            .toSet()
+    }
+
+    /**
      * Удаляет передачи за пределами окна хранения.
      *
      * @param now текущий момент;
@@ -279,13 +374,23 @@ class EpgStore(
             fromAt = now.minus(backHours, ChronoUnit.HOURS).toEpochMilli(),
             toAt = now.plus(WINDOW_FORWARD_HOURS, ChronoUnit.HOURS).toEpochMilli(),
         )
+        markChanged()
+    }
+
+    /** Отмечает, что содержимое гида изменилось: кэш провайдера обязан перечитаться. */
+    private fun markChanged() {
+        revisionCounter.incrementAndGet()
     }
 
     private companion object {
         const val WINDOW_FORWARD_HOURS = 48L
 
-        /** Максимальная длительность передачи: запас для нижней границы выборки. */
-        const val PROGRAMME_MAX_HOURS = 8L
+        /**
+         * Максимальная длительность передачи: запас для нижней границы выборки.
+         *
+         * У epg.one строки-заглушки занимают по 12 часов, поэтому восьми часов не хватало.
+         */
+        const val PROGRAMME_MAX_HOURS = 12L
 
         /** Половина окна свежести гида: столько часов назад и вперёд ищем передачи. */
         const val FRESH_HOURS = 12L

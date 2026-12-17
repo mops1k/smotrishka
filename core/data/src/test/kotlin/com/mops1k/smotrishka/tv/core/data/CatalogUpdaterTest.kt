@@ -92,6 +92,16 @@ class CatalogUpdaterTest {
         </tv>
     """.trimIndent()
 
+    /** Гид, который покрывает эфир дольше часа: нужен, чтобы проверять свежесть провайдера. */
+    private val longProviderXmltv = """
+        <tv>
+          <channel id="one"><display-name>Первый</display-name></channel>
+          <programme start="20261102120000 +0000" stop="20261102150000 +0000" channel="one">
+            <title>Длинная передача</title>
+          </programme>
+        </tv>
+    """.trimIndent()
+
     @Before
     fun setUp() {
         server = MockWebServer()
@@ -172,6 +182,70 @@ class CatalogUpdaterTest {
     }
 
     @Test
+    fun `свежий гид провайдера не качается повторно`() = runTest {
+        val base = server.url("/").toString().trimEnd('/')
+        server.enqueue(
+            MockResponse().setBody(playlistBody(base = base, epgUrl = "$base/provider.xml.gz")),
+        )
+        server.enqueue(MockResponse().setBody(gzip(longProviderXmltv)))
+        updater.update(source = PlaylistSource.M3uUrl(url = "$base/list.m3u"))
+
+        server.enqueue(
+            MockResponse().setBody(playlistBody(base = base, epgUrl = "$base/provider.xml.gz")),
+        )
+        val second = updater.update(source = PlaylistSource.M3uUrl(url = "$base/list.m3u"))
+
+        assertThat(second).isInstanceOf(UpdateResult.Success::class.java)
+        // Плейлист дважды, гид провайдера один раз: второй проход видит свежий гид.
+        assertThat(server.requestCount).isEqualTo(3)
+    }
+
+    @Test
+    fun `устаревшая запись импорта удаляется при обновлении`() = runTest {
+        val base = server.url("/").toString().trimEnd('/')
+        importTracker.start("http://old.test/guide.xml.gz", now = 1_000)
+        server.enqueue(
+            MockResponse().setBody(playlistBody(base = base, epgUrl = "$base/provider.xml.gz")),
+        )
+        server.enqueue(MockResponse().setBody(gzip(longProviderXmltv)))
+
+        updater.update(source = PlaylistSource.M3uUrl(url = "$base/list.m3u"))
+
+        assertThat(importTracker.isUnfinished("http://old.test/guide.xml.gz")).isFalse()
+    }
+
+    @Test
+    fun `обновление только гида не перекачивает свежий гид провайдера`() = runTest {
+        val base = server.url("/").toString().trimEnd('/')
+        val epgUrl = "$base/provider.xml.gz"
+        server.enqueue(MockResponse().setBody(playlistBody(base = base, epgUrl = epgUrl)))
+        server.enqueue(MockResponse().setBody(gzip(longProviderXmltv)))
+        updater.update(source = PlaylistSource.M3uUrl(url = "$base/list.m3u"))
+
+        server.enqueue(MockResponse().setBody(playlistBody(base = base, epgUrl = epgUrl)))
+        val result = updater.updateGuide(PlaylistSource.M3uUrl(url = "$base/list.m3u"))
+
+        assertThat(result).isInstanceOf(UpdateResult.Success::class.java)
+        // Второй проход читает только плейлист, чтобы узнать адрес гида.
+        assertThat(server.requestCount).isEqualTo(3)
+    }
+
+    @Test
+    fun `импорт нового плейлиста перекачивает свежий гид провайдера`() = runTest {
+        val base = server.url("/").toString().trimEnd('/')
+        val epgUrl = "$base/provider.xml.gz"
+        server.enqueue(MockResponse().setBody(playlistBody(base = base, epgUrl = epgUrl)))
+        server.enqueue(MockResponse().setBody(gzip(longProviderXmltv)))
+        updater.update(source = PlaylistSource.M3uUrl(url = "$base/list.m3u"))
+
+        server.enqueue(MockResponse().setBody(gzip(longProviderXmltv)))
+        val result = updater.updateEpgOnly(epgUrl = epgUrl, forceRefresh = true)
+
+        assertThat(result).isInstanceOf(UpdateResult.Success::class.java)
+        assertThat(server.requestCount).isEqualTo(3)
+    }
+
+    @Test
     fun `сбой программы передач не стирает каталог`() = runTest {
         val base = server.url("/").toString().trimEnd('/')
         server.enqueue(MockResponse().setBody(playlistBody(base = base, epgUrl = "$base/epg.xml.gz")))
@@ -238,12 +312,14 @@ class CatalogUpdaterTest {
     fun `гид с тем же хостом, что у гида провайдера, не качается повторно`() = runTest {
         val base = server.url("/").toString().trimEnd('/')
         guideRepository.add(url = "$base/guide.xml.gz", name = "Тот же хост")
+        importTracker.start("$base/guide.xml.gz", now = 1_000)
         server.enqueue(MockResponse().setBody(playlistBody(base = base, epgUrl = "$base/provider.xml.gz")))
         server.enqueue(MockResponse().setBody(gzip(providerXmltv)))
 
         updater.update(source = PlaylistSource.M3uUrl(url = "$base/list.m3u"))
 
         assertThat(server.requestCount).isEqualTo(2)
+        assertThat(importTracker.isUnfinished("$base/guide.xml.gz")).isFalse()
     }
 
     @Test

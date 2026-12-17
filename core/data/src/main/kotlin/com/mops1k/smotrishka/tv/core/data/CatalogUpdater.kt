@@ -124,8 +124,13 @@ class CatalogUpdater(
 
         val epgUrl = playlist.epgUrl?.takeIf { it.isNotBlank() }
         val importer = streamImporter
+        val providerFresh = epgUrl != null &&
+            isProviderGuideFresh(now, epgUrl, forceRefresh = false)
         if (epgUrl == null) {
             reason = "В плейлисте нет адреса программы передач"
+        } else if (providerFresh) {
+            android.util.Log.d("SmotrishkaSync", "epg import: пропущен — гид провайдера свеж")
+            loadedProviderUrl = epgUrl
         } else if (importer != null) {
             // Гид провайдера пишется пачками: у крупного провайдера это сотни тысяч передач,
             // и держать их все объектами в памяти незачем — это и был пик памяти в ANR-снимке.
@@ -141,6 +146,7 @@ class CatalogUpdater(
             ) {
                 is EpgStreamResult.Success -> {
                     epgStore.prune(now, backHours = backHours)
+                    guideState?.markFetched(providerGuideKey(epgUrl), now)
                     programmes = imported.added
                     loadedProviderUrl = epgUrl
                 }
@@ -155,6 +161,7 @@ class CatalogUpdater(
             is XmltvParseResult.Success -> {
                 epgStore.replace(loaded.epg)
                 epgStore.prune(now, backHours = backHours)
+                guideState?.markFetched(providerGuideKey(epgUrl), now)
                 programmes = loaded.epg.programmes.size
                 loadedProviderUrl = epgUrl
             }
@@ -166,6 +173,7 @@ class CatalogUpdater(
             catalogChannels = playlist.channels,
             loadedProviderUrl = loadedProviderUrl,
         )
+        discardStaleImports(providerUrl = epgUrl)
 
         val failureReason = reason
         return if (failureReason == null) {
@@ -193,15 +201,50 @@ class CatalogUpdater(
      *
      * @param epgUrl адрес XMLTV либо `null`, если у плейлиста его нет;
      * @param force полное обновление: кэш программы сбрасывается, а гиды перекачиваются
-     *   независимо от того, как давно их загружали.
+     *   независимо от того, как давно их загружали;
+     * @param forceRefresh перекачать гид провайдера, не стирая уже загруженную программу:
+     *   нужно после импорта нового плейлиста с тем же адресом гида.
      */
-    suspend fun updateEpgOnly(epgUrl: String?, force: Boolean = false): UpdateResult =
-        withContext(Dispatchers.IO) {
-            syncMutex.withLock { updateEpgOnlyLocked(epgUrl, force) }
+    suspend fun updateEpgOnly(
+        epgUrl: String?,
+        force: Boolean = false,
+        forceRefresh: Boolean = false,
+    ): UpdateResult = withContext(Dispatchers.IO) {
+        syncMutex.withLock { updateEpgOnlyLocked(epgUrl, force, forceRefresh) }
+    }
+
+    /**
+     * Обновляет только программу передач, не трогая каталог.
+     *
+     * Нужно фоновой задаче, которая обновляет гид к концу покрытия: каталог при этом
+     * перечитывать незачем. Адрес гида берётся из активного источника, поэтому плейлист
+     * всё же читается — но каталог в базе не заменяется.
+     *
+     * @param source настроенный источник;
+     * @return итог обновления программы.
+     */
+    suspend fun updateGuide(source: PlaylistSource): UpdateResult = withContext(Dispatchers.IO) {
+        val playlist = when (val loaded = playlistLoader.load(source)) {
+            is M3uParseResult.Failure -> return@withContext UpdateResult.Failure(loaded.reason)
+            is M3uParseResult.Success -> loaded.playlist
         }
+        val epgUrl = playlist.epgUrl?.takeIf { it.isNotBlank() }
+        if (epgUrl == null) {
+            // Провайдерского гида нет: полный проход не стирает программу и обновит гиды
+            // пользователя, а каталог заменится тем же содержимым.
+            return@withContext update(source)
+        }
+        syncMutex.withLock {
+            updateEpgOnlyLocked(epgUrl, force = false, forceRefresh = false)
+        }
+    }
 
     /** Тело [updateEpgOnly] под мьютексом синхронизации. */
-    private suspend fun updateEpgOnlyLocked(epgUrl: String?, force: Boolean): UpdateResult {
+    private suspend fun updateEpgOnlyLocked(
+        epgUrl: String?,
+        force: Boolean,
+        forceRefresh: Boolean,
+    ): UpdateResult {
         val now = clock.instant()
         val epgWindow = settings.epgWindowHours.first().toLong()
         val archiveDepth = settings.archiveDepthHours.first().toLong()
@@ -222,10 +265,15 @@ class CatalogUpdater(
             android.util.Log.d("SmotrishkaSync", "epg full refresh: кэш программы сброшен")
             epgStore.clear()
         }
+        val providerFresh = url != null && !force &&
+            isProviderGuideFresh(now, url, forceRefresh)
         if (url == null) {
             // Адреса нет: программа собирается только из гидов пользователя, старое чистим.
             epgStore.clear()
             reason = "В плейлисте нет адреса программы передач"
+        } else if (providerFresh) {
+            android.util.Log.d("SmotrishkaSync", "epg import: пропущен — гид провайдера свеж")
+            loadedProviderUrl = url
         } else if (importer != null) {
             // Программу не стираем: пока новый гид пишется пачками, старая программа должна
             // оставаться доступной в плеере. Устаревшее срежет prune по окну.
@@ -239,6 +287,7 @@ class CatalogUpdater(
             ) {
                 is EpgStreamResult.Success -> {
                     epgStore.prune(now, backHours = backHours)
+                    guideState?.markFetched(providerGuideKey(url), now)
                     programmes = imported.added
                     loadedProviderUrl = url
                 }
@@ -255,6 +304,7 @@ class CatalogUpdater(
                 is XmltvParseResult.Success -> {
                     epgStore.replace(loaded.epg)
                     epgStore.prune(now, backHours = backHours)
+                    guideState?.markFetched(providerGuideKey(url), now)
                     programmes = loaded.epg.programmes.size
                     loadedProviderUrl = url
                 }
@@ -268,6 +318,7 @@ class CatalogUpdater(
             loadedProviderUrl = loadedProviderUrl,
             force = force,
         )
+        discardStaleImports(providerUrl = url)
 
         val failureReason = reason
         return if (failureReason == null) {
@@ -314,6 +365,9 @@ class CatalogUpdater(
                     "SmotrishkaSync",
                     "epg guide: ${guide.name} пропущен — тот же хост, что у гида провайдера",
                 )
+                // Гид с того же хоста заменён провайдерским: его оборванная запись
+                // больше не должна считаться незавершённым импортом.
+                importTracker?.discard(guide.url)
                 return@forEach
             }
 
@@ -409,6 +463,48 @@ class CatalogUpdater(
         if (expectedChannels == 0) return false
         val covered = epgStore.coveredChannels(from, to)
         return covered.toLong() * 100 >= expectedChannels.toLong() * COVERAGE_PERCENT
+    }
+
+    /**
+     * Свеж ли гид провайдера: загружен меньше [GUIDE_REFRESH_HOURS] часов назад,
+     * покрывает окно и его импорт не был оборван.
+     *
+     * Без этой проверки стартовая синхронизация и фоновая задача гида перекачивали
+     * один и тот же большой гид по несколько раз (наблюдение на устройстве 17.12.2026).
+     */
+    private suspend fun isProviderGuideFresh(
+        now: Instant,
+        epgUrl: String,
+        forceRefresh: Boolean,
+    ): Boolean {
+        if (forceRefresh) return false
+        if (importTracker?.isUnfinished(epgUrl) == true) return false
+        val last = guideState?.lastFetched(providerGuideKey(epgUrl)) ?: return false
+        if (!last.plus(GUIDE_REFRESH_HOURS, ChronoUnit.HOURS).isAfter(now)) return false
+        // Программу могли очистить вручную или после импорта нового плейлиста: пустой
+        // базе верить нельзя, даже если отметка о загрузке ещё свежая.
+        val coverageEnd = runCatching { epgStore.coverageEnd() }.getOrNull() ?: return false
+        return coverageEnd.isAfter(now.plus(UpdateScheduler.GUIDE_LEAD_HOURS, ChronoUnit.HOURS))
+    }
+
+    private fun providerGuideKey(url: String): String = "provider:$url"
+
+    /**
+     * Убирает записи импорта гидов, которых больше нет среди активных источников.
+     *
+     * Активный провайдерский адрес передаётся даже при сбое его импорта: запись об обрыве
+     * должна остаться, иначе следующий запуск не повторит загрузку.
+     */
+    private suspend fun discardStaleImports(providerUrl: String?) {
+        val active = buildSet {
+            providerUrl?.let(::add)
+            runCatching { guideRepository?.guides().orEmpty() }
+                .getOrDefault(emptyList())
+                .forEach { add(it.url) }
+        }
+        if (active.isNotEmpty()) {
+            runCatching { importTracker?.discardExcept(active) }
+        }
     }
 
     /** Гид загружали меньше [GUIDE_REFRESH_HOURS] часов назад. */

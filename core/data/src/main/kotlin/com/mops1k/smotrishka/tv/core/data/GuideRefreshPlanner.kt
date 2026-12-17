@@ -23,10 +23,16 @@ class GuideRefreshPlanner @Inject constructor(
     /**
      * Пересчитывает срок обновления гида и ставит задачу.
      *
-     * @param now текущий момент.
+     * @param now текущий момент;
+     * @param scheduleImmediate ставить ли немедленную задачу гида. При старте приложения
+     *   без файлового источника её уже выполняет разовая полная синхронизация, поэтому
+     *   второй воркер не нужен.
      * @return задержка до обновления в миллисекундах (0 — обновляем сразу).
      */
-    suspend fun plan(now: Instant = Instant.now()): Long {
+    suspend fun plan(
+        now: Instant = Instant.now(),
+        scheduleImmediate: Boolean = true,
+    ): Long {
         val unfinished = runCatching { importTracker.unfinished() }.getOrDefault(emptyList())
         val delay = GuideRefreshPolicy.delayMillis(
             now = now,
@@ -38,6 +44,13 @@ class GuideRefreshPlanner @Inject constructor(
                 "SmotrishkaSync",
                 "гид обновим сразу: незавершённых импортов ${unfinished.size}",
             )
+            if (!scheduleImmediate) {
+                android.util.Log.d(
+                    "SmotrishkaSync",
+                    "немедленное обновление гида выполнит стартовая синхронизация",
+                )
+                return 0L
+            }
         }
         scheduler.scheduleGuideRefresh(delay)
         return delay

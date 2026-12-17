@@ -8,7 +8,6 @@ import androidx.lifecycle.viewModelScope
 import android.net.Uri
 import com.mops1k.smotrishka.tv.core.data.AudioLanguage
 import com.mops1k.smotrishka.tv.core.data.CatalogStore
-import com.mops1k.smotrishka.tv.core.data.ChannelEpgStore
 import com.mops1k.smotrishka.tv.core.data.EpgProvider
 import com.mops1k.smotrishka.tv.core.data.NowProgramme
 import com.mops1k.smotrishka.tv.core.data.FavoritesStore
@@ -46,7 +45,6 @@ import javax.inject.Inject
  * смены источника), плеер честно скажет об этом вместо пустого чёрного экрана.
  *
  * @param catalogStore каталог каналов;
- * @param channelEpgStore сохранённые связи каналов с гидом (логотипы панелей);
  * @param settingsStore настройки плеера (буферизация);
  * @param clock текущее время (подменяется в тестах);
  * @param epgProvider единственный вход к телепрограмме;
@@ -55,7 +53,6 @@ import javax.inject.Inject
 @HiltViewModel
 class PlayerViewModel @Inject constructor(
     private val catalogStore: CatalogStore,
-    private val channelEpgStore: ChannelEpgStore,
     private val settingsStore: PlayerSettingsStore,
     private val recentChannels: RecentChannelsStore,
     private val favoritesStore: FavoritesStore,
@@ -190,14 +187,12 @@ class PlayerViewModel @Inject constructor(
      * по сохранённой связи каналов. Читаются только нужные иконки.
      */
     private suspend fun logoUrls(channels: List<Channel>): Map<String, String> {
-        val withoutLogo = channels.filter { it.logoUrl.isNullOrBlank() }
-        if (withoutLogo.isEmpty()) return emptyMap()
-        val links = runCatching { channelEpgStore.links() }.getOrDefault(emptyMap())
-        val epgIds = withoutLogo.mapNotNull { links[it.id] }.toSet()
-        val icons = epgProvider.epgIcons(epgIds)
-        return withoutLogo.mapNotNull { channel ->
-            links[channel.id]?.let { icons[it] }?.let { channel.id.value to it }
-        }.toMap()
+        if (channels.none { it.logoUrl.isNullOrBlank() }) return emptyMap()
+        val links = runCatching { epgProvider.links(channels, clock.instant()) }
+            .getOrDefault(emptyMap())
+        return runCatching { epgProvider.logos(channels, links) }
+            .getOrDefault(emptyMap())
+            .mapKeys { (channelId, _) -> channelId.value }
     }
 
     /**
@@ -278,43 +273,18 @@ class PlayerViewModel @Inject constructor(
         val now = clock.instant()
         val depthHours = settingsStore.archiveDepthHours.first()
         // Такое же окно, как на экране «Телепрограмма»: глубина архива назад и сутки вперёд.
-        val backHours = maxOf(SCHEDULE_BACK_HOURS, depthHours.toLong())
+        val backHours = maxOf(EpgProvider.SCHEDULE_BACK_HOURS, depthHours.toLong())
         // Сдвиг гида и окно считает провайдер — тот же вход, что у списков каналов.
         val programmes = epgProvider.schedule(
             channel = channel,
             from = now.minus(backHours, ChronoUnit.HOURS),
-            to = now.plus(SCHEDULE_FORWARD_HOURS, ChronoUnit.HOURS),
+            to = now.plus(EpgProvider.SCHEDULE_FORWARD_HOURS, ChronoUnit.HOURS),
             now = now,
         )
-        // Диагностика: видно, с каким каналом гида сопоставлен канал и что считается текущим.
-        logGuideMatch(channel, programmes)
         return ProgrammeRows.build(
             programmes = programmes,
             now = now,
             channelHasArchive = channel.archive != null,
-        )
-    }
-
-    /**
-     * Диагностика сопоставления канала с гидом.
-     *
-     * Пишет в журнал, с каким каналом гида сопоставлен канал каталога и какая передача
-     * считается текущей. Нужно, чтобы отличить чужую сетку передач от сдвига времени.
-     */
-    private suspend fun logGuideMatch(channel: Channel, programmes: List<Programme>) {
-        val epgId = runCatching { epgProvider.epgId(channel, clock.instant()) }.getOrNull()
-        val epgName = epgId?.let { epgProvider.epgName(it) }
-        val at = clock.instant()
-        val current = programmes.firstOrNull { !it.start.isAfter(at) && it.end.isAfter(at) }
-        val head = programmes.take(3).joinToString(" | ") { "${it.title} ${it.start}..${it.end}" }
-        val tail = programmes.takeLast(3).joinToString(" | ") { "${it.title} ${it.start}..${it.end}" }
-        android.util.Log.d(
-            "SmotrishkaGuide",
-            "канал='${channel.name}' epgId=${epgId ?: "нет"} гид='${epgName.orEmpty()}' " +
-                "всего=${programmes.size} сдвиг=${epgProvider.shiftSeconds(channel.id.value)} " +
-                "текущая='${current?.title.orEmpty()}' " +
-                "начало=${current?.start} конец=${current?.end} сейчас=$at " +
-                "первые=[$head] последние=[$tail]",
         )
     }
 
@@ -477,10 +447,6 @@ class PlayerViewModel @Inject constructor(
 
         private const val WINDOW_HOURS = 24L
         private const val STOP_TIMEOUT_MS = 5_000L
-
-        /** Окно телепрограммы в OSD: столько же, сколько на экране программы. */
-        private const val SCHEDULE_BACK_HOURS = 12L
-        private const val SCHEDULE_FORWARD_HOURS = 24L
 
         /** Как часто обновляем передачу в OSD. */
         private const val PROGRAMME_TICK_MS = 20_000L

@@ -140,11 +140,6 @@ class PlayerViewModelTest {
 
     private fun viewModel(channelId: String, startEpoch: Long = PlayerViewModel.NO_START) = PlayerViewModel(
         catalogStore = catalogStore,
-        channelEpgStore = ChannelEpgStore(
-            dao = database.channelEpgDao(),
-            epgStore = epgStore,
-            epgMatcher = EpgMatcher(),
-        ),
         settingsStore = settingsStore,
         recentChannels = com.mops1k.smotrishka.tv.core.data.RecentChannelsStore(dataStore),
         favoritesStore = com.mops1k.smotrishka.tv.core.data.FavoritesStore(dataStore),

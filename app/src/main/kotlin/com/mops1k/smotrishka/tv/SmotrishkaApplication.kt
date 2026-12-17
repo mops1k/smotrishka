@@ -59,15 +59,23 @@ class SmotrishkaApplication : Application(), Configuration.Provider {
         super.onCreate()
         CrashGuard.install(this)
         updateScheduler.schedulePeriodic()
-        // Гид обновляется заранее — за час до конца покрытия, а не по фиксированному интервалу.
+        // Пояс устройства учитываем один раз: провайдеры часто отдают сетку без зоны,
+        // и без поправки все передачи уезжают на смещение пояса (замечание 09.11.2026).
         CoroutineScope(Dispatchers.IO).launch {
-            // Пояс устройства учитываем один раз: провайдеры часто отдают сетку без зоны,
-            // и без поправки все передачи уезжают на смещение пояса (замечание 09.11.2026).
             runCatching { playerSettings.applyAutoEpgShiftOnce() }
                 .onFailure { android.util.Log.e("SmotrishkaSync", "epg shift init failed", it) }
         }
+        // Стартовое обновление и срок следующей загрузки гида решаем вместе: без файлового
+        // источника немедленный гид уже входит в разовую синхронизацию, поэтому второй
+        // воркер не ставим. Иначе старт поднимал два воркера, и оба качали один гид.
         CoroutineScope(Dispatchers.IO).launch {
-            runCatching { guideRefreshPlanner.plan() }
+            val fromFile = runCatching { playerSettings.fileSourceUri.first() }.getOrNull()
+            if (fromFile == null) {
+                updateScheduler.syncNow()
+            } else {
+                android.util.Log.d("SmotrishkaSync", "каталог из файла: автосинхронизация пропущена")
+            }
+            runCatching { guideRefreshPlanner.plan(scheduleImmediate = fromFile != null) }
                 .onSuccess { delay ->
                     android.util.Log.d("SmotrishkaSync", "гид обновится через $delay мс")
                 }
@@ -84,15 +92,6 @@ class SmotrishkaApplication : Application(), Configuration.Provider {
             // поэтому парсер получает её при старте приложения (замечание 09.11.2026).
             runCatching { m3uParser.languageFromName = playerSettings.languageFromName.first() }
                 .onFailure { android.util.Log.e("SmotrishkaSync", "language from name init failed", it) }
-        }
-        // Если каталог загружен из файла, автосинхронизация по коду не должна его перезаписывать.
-        CoroutineScope(Dispatchers.IO).launch {
-            val fromFile = runCatching { playerSettings.fileSourceUri.first() }.getOrNull()
-            if (fromFile == null) {
-                updateScheduler.syncNow()
-            } else {
-                android.util.Log.d("SmotrishkaSync", "каталог из файла: автосинхронизация пропущена")
-            }
         }
         // Проверка архива раз в сутки: значок в списке ставится по факту выдачи, а не по тегу.
         CoroutineScope(Dispatchers.IO).launch {

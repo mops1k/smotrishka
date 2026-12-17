@@ -6,6 +6,7 @@ import com.mops1k.smotrishka.tv.core.model.EpgChannel
 import com.mops1k.smotrishka.tv.core.model.Programme
 import com.mops1k.smotrishka.tv.core.playlist.EpgIndex
 import com.mops1k.smotrishka.tv.core.playlist.EpgMatcher
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -17,6 +18,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.temporal.ChronoUnit
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -45,22 +47,67 @@ class EpgProvider @Inject constructor(
     private val matcher: EpgMatcher = EpgMatcher(),
 ) {
 
-    /** Кеш индекса: гидов тысячи каналов, пересобирать их на каждый экран нельзя. */
-    private val cachedMutex = Mutex()
+    /** Кэш снимка гида: гидов тысячи каналов, пересобирать их на каждый экран нельзя. */
+    private val snapshotMutex = Mutex()
 
     @Volatile
-    private var cached: CachedIndex? = null
+    private var cachedSnapshot: GuideSnapshot? = null
+
+    /** Кэш сохранённых связей: пересборка меняет ревизию и сбрасывает его. */
+    @Volatile
+    private var cachedStoredLinks: StoredLinks? = null
+
+    /** Кэш выбранного гида на канал: экран не пересчитывает одно и то же. */
+    private val linkCache = ConcurrentHashMap<ChannelId, CachedLink>()
 
     /**
      * Связи каналов каталога с каналами гида.
+     *
+     * Сохранённые связи читает сам провайдер: экраны не должны знать, откуда берётся
+     * соответствие, и не должны копировать обход `ChannelEpgStore` (правило 09.11.2026).
+     * Готовый выбор кэшируется до изменения гида, связей или конца минуты.
      *
      * @param channels каналы каталога;
      * @param now текущий момент: по нему определяются свежие каналы гида.
      */
     suspend fun links(channels: List<Channel>, now: Instant): Map<ChannelId, String> {
         if (channels.isEmpty()) return emptyMap()
-        val stored = runCatching { channelEpgStore.links() }.getOrDefault(emptyMap())
-        return links(channels, stored, now)
+        val storedState = storedLinks()
+        val stored = storedState?.links.orEmpty()
+        val storedRevision = channelEpgStore.revision
+        val snapshot = snapshot(now)
+        return withContext(Dispatchers.Default) {
+            val result = LinkedHashMap<ChannelId, String>(channels.size)
+            for (channel in channels) {
+                val cached = cachedLink(channel, snapshot, storedRevision)
+                val epgId = if (cached != null) {
+                    cached.epgId
+                } else {
+                    val chosen = choose(
+                        channel = channel,
+                        stored = stored,
+                        index = snapshot.index,
+                        covered = snapshot.covered,
+                        realNow = snapshot.realNow,
+                    )
+                    val verified = chosen?.let { verified(channel, it, stored, snapshot.index, now) }
+                    // Сбой чтения связей не кэшируем: иначе пустое соответствие
+                    // залипло бы до следующей пересборки.
+                    if (storedState != null) {
+                        linkCache[channel.id] = CachedLink(
+                            guideRevision = snapshot.guideRevision,
+                            bucket = snapshot.bucket,
+                            storedRevision = storedRevision,
+                            channelFingerprint = fingerprint(channel),
+                            epgId = verified,
+                        )
+                    }
+                    verified
+                }
+                if (epgId != null) result[channel.id] = epgId
+            }
+            result
+        }
     }
 
     /**
@@ -86,36 +133,110 @@ class EpgProvider @Inject constructor(
         now: Instant,
     ): Map<ChannelId, String> {
         if (channels.isEmpty()) return emptyMap()
-        val epgChannels = runCatching { epgStore.epgChannels() }.getOrDefault(emptyList())
-        val fresh = runCatching { epgStore.freshChannelIds(now) }.getOrDefault(emptySet())
-        // Индекс строится один раз на версию гида, параллельно и вне главного потока:
-        // каналов каталога и гида тысячи, нормализация имён на главном потоке вешала экран.
-        val index = indexFor(epgChannels)
-        return channels.mapNotNull { channel ->
-            val chosen = choose(channel, stored, index, fresh, now) ?: return@mapNotNull null
-            val verified = verified(channel, chosen, stored, index, now)
-            if (verified != chosen) {
-                android.util.Log.d(
-                    "SmotrishkaGuide",
-                    "канал='${channel.name}' подмена $chosen отменена проверкой сеток",
-                )
-            }
-            channel.id to verified
-        }.toMap()
+        val snapshot = snapshot(now)
+        return withContext(Dispatchers.Default) {
+            channels.mapNotNull { channel ->
+                val chosen = choose(
+                    channel = channel,
+                    stored = stored,
+                    index = snapshot.index,
+                    covered = snapshot.covered,
+                    realNow = snapshot.realNow,
+                ) ?: return@mapNotNull null
+                val verified = verified(channel, chosen, stored, snapshot.index, now)
+                if (verified != chosen) {
+                    android.util.Log.d(
+                        "SmotrishkaGuide",
+                        "канал='${channel.name}' подмена $chosen отменена проверкой сеток",
+                    )
+                }
+                channel.id to verified
+            }.toMap()
+        }
     }
 
     /**
-     * Возвращает индекс каналов гида, строя его при первом обращении.
+     * Снимок гида на момент: каналы, индекс, свежие и «настоящие» каналы.
      *
-     * @param epgChannels каналы гида.
+     * Живёт до изменения гида ([EpgStore.revision]) или до перехода на следующую минуту:
+     * свежесть зависит от времени. Пересобирается один раз, а не на каждый канал.
+     *
+     * @param now текущий момент.
      */
-    private suspend fun indexFor(epgChannels: List<EpgChannel>): EpgIndex {
-        val key = epgChannels.size to epgChannels.hashCode()
-        return cachedMutex.withLock {
-            cached?.takeIf { it.key == key }?.index ?: buildIndex(epgChannels).also { index ->
-                cached = CachedIndex(key, index)
+    private suspend fun snapshot(now: Instant): GuideSnapshot {
+        val bucket = now.epochSecond / CACHE_BUCKET_SECONDS
+        val guideRevision = epgStore.revision
+        cachedSnapshot
+            ?.takeIf { it.guideRevision == guideRevision && it.bucket == bucket }
+            ?.let { return it }
+        return snapshotMutex.withLock {
+            cachedSnapshot
+                ?.takeIf { it.guideRevision == guideRevision && it.bucket == bucket }
+                ?.let { return@withLock it }
+            val epgChannels = readOr<List<EpgChannel>?>(null) { epgStore.epgChannels() }
+            val covered = readOr<Set<String>?>(null) { epgStore.freshChannelIds(now) }
+            val realNow = readOr<Set<String>?>(null) { epgStore.realCurrentChannelIds(now) }
+            val snapshot = GuideSnapshot(
+                guideRevision = guideRevision,
+                bucket = bucket,
+                epgChannels = epgChannels.orEmpty(),
+                index = buildIndex(epgChannels.orEmpty()),
+                covered = covered.orEmpty(),
+                realNow = realNow.orEmpty(),
+            )
+            // Неполный снимок (база занята) не кэшируем: следующий проход повторит чтение.
+            if (epgChannels != null && covered != null && realNow != null) {
+                cachedSnapshot = snapshot
             }
+            snapshot
         }
+    }
+
+    /**
+     * Сохранённые связи каналов с гидом по ревизии [ChannelEpgStore].
+     *
+     * @return связи или `null`, если прочитать не удалось: тогда результат не кэшируется.
+     */
+    private suspend fun storedLinks(): StoredLinks? {
+        val revision = channelEpgStore.revision
+        cachedStoredLinks?.takeIf { it.revision == revision }?.let { return it }
+        val loaded = try {
+            channelEpgStore.links()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            android.util.Log.w("SmotrishkaGuide", "сохранённые связи не прочитаны", error)
+            return null
+        }
+        return StoredLinks(revision = revision, links = loaded).also { cachedStoredLinks = it }
+    }
+
+    /**
+     * Готовый выбор гида для канала, если он сделан по тем же входным данным.
+     */
+    private fun cachedLink(
+        channel: Channel,
+        snapshot: GuideSnapshot,
+        storedRevision: Long,
+    ): CachedLink? = linkCache[channel.id]?.takeIf { cached ->
+        cached.guideRevision == snapshot.guideRevision &&
+            cached.bucket == snapshot.bucket &&
+            cached.storedRevision == storedRevision &&
+            cached.channelFingerprint == fingerprint(channel)
+    }
+
+    /** Отпечаток канала, от которого зависит выбор гида: имя и `tvg-id`. */
+    private fun fingerprint(channel: Channel): String = "${channel.name}\u0000${channel.epgId.orEmpty()}"
+
+    /**
+     * Чтение с запасным значением; отмена корутины не глотается.
+     */
+    private suspend fun <T> readOr(default: T, block: suspend () -> T): T = try {
+        block()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        default
     }
 
     /**
@@ -135,8 +256,30 @@ class EpgProvider @Inject constructor(
         EpgIndex.fromNames(epgChannels, names, matcher)
     }
 
-    /** Индекс и ключ версии гида, по которому он построен. */
-    private data class CachedIndex(val key: Pair<Int, Int>, val index: EpgIndex)
+    /** Снимок гида: каналы, индекс и множества для выбора свежего источника. */
+    private data class GuideSnapshot(
+        val guideRevision: Long,
+        val bucket: Long,
+        val epgChannels: List<EpgChannel>,
+        val index: EpgIndex,
+        val covered: Set<String>,
+        val realNow: Set<String>,
+    )
+
+    /** Сохранённые связи и версия, по которой они прочитаны. */
+    private data class StoredLinks(
+        val revision: Long,
+        val links: Map<ChannelId, String>,
+    )
+
+    /** Готовый выбор гида и ключ, по которому он сделан. */
+    private data class CachedLink(
+        val guideRevision: Long,
+        val bucket: Long,
+        val storedRevision: Long,
+        val channelFingerprint: String,
+        val epgId: String?,
+    )
 
     /**
      * Передачи канала каталога: канал гида определяется провайдером.
@@ -151,9 +294,9 @@ class EpgProvider @Inject constructor(
         from: Instant,
         to: Instant,
         now: Instant,
-    ): List<com.mops1k.smotrishka.tv.core.model.Programme> {
-        val epgId = epgId(channel, now) ?: return emptyList()
-        return epgStore.programmes(epgId, from, to)
+    ): List<Programme> = withContext(Dispatchers.Default) {
+        val epgId = epgId(channel, now) ?: return@withContext emptyList()
+        epgStore.programmes(epgId, from, to)
     }
 
     /**
@@ -163,12 +306,13 @@ class EpgProvider @Inject constructor(
      * выборки и сдвиг гида (общий и поканальный) считаются в одном месте, поэтому списки
      * не расходятся (указание Александра 11.11.2026).
      *
-     * Окно расширяется на сдвиг любого знака: у канала со сдвигом −3 ч «сейчас» для гида
-     * наступает через три часа, и без запаса в будущем передача не находилась вовсе —
-     * главный экран показывал передачу, а оверлей каналов нет.
+     * Окно выборки для каждого канала считается в его сдвиге: у канала со сдвигом −3 ч
+     * «сейчас» для гида наступает через три часа, и без поправки передача не находилась
+     * вовсе. Каналы группируются по сдвигу, поэтому один такой канал не расширяет
+     * выборку остальным.
      *
-     * Передачи запрашиваются одним действием на всё окно: по запросу на канал список открывался
-     * бы секундами, а на каталоге в тысячи каналов — минутами.
+     * Передачи запрашиваются лёгким запросом «сейчас и далее»: полное окно на несколько часов
+     * вперёд читало бы тысячи лишних строк, а запрос на каждый канал — минутами.
      *
      * @param channels каналы каталога, по которым нужны передачи (только они, не весь каталог);
      * @param now текущий момент;
@@ -192,32 +336,39 @@ class EpgProvider @Inject constructor(
             channel.id.value to
                 (shiftSettings.own[channel.id.value] ?: shiftSettings.default).toLong() * 3600L
         }
-        // Сдвиг назад требует запаса в прошлом, сдвиг вперёд — в будущем.
-        val maxBack = shiftSeconds.values.maxOrNull()?.coerceAtLeast(0L) ?: 0L
-        val maxForward = shiftSeconds.values.minOrNull()?.let { (-it).coerceAtLeast(0L) } ?: 0L
-        val programmes = runCatching {
-            epgStore.programmesByChannel(
-                from = now.minus(backHours, ChronoUnit.HOURS).minusSeconds(maxBack),
-                to = now.plus(forwardHours, ChronoUnit.HOURS).plusSeconds(maxForward),
-            )
-        }.getOrDefault(emptyMap())
-        if (programmes.isEmpty()) return emptyMap()
-        return channels.mapNotNull { channel ->
-            val epgId = matched[channel.id] ?: channel.epgId?.takeIf { it.isNotBlank() }
-                ?: return@mapNotNull null
-            val schedule = programmes[epgId] ?: return@mapNotNull null
-            val shift = shiftSeconds[channel.id.value] ?: 0L
-            val at = now.minusSeconds(shift)
-            val current = schedule.firstOrNull { !it.start.isAfter(at) && it.end.isAfter(at) }
-                ?: return@mapNotNull null
-            channel.id to NowProgramme(
-                title = current.title,
-                description = current.description,
-                start = current.start.plusSeconds(shift),
-                end = current.end.plusSeconds(shift),
-                nextTitle = schedule.firstOrNull { it.start.isAfter(at) }?.title,
-            )
-        }.toMap()
+        val windowTo = now.plus(forwardHours, ChronoUnit.HOURS)
+        return withContext(Dispatchers.Default) {
+            val result = LinkedHashMap<ChannelId, NowProgramme>()
+            // Каналы группируются по сдвигу: каждому сдвигу — своё окно в его времени.
+            // Раньше окно расширялось на максимальный сдвиг всего списка, и один
+            // канал с большим сдвигом заставлял читать лишние часы для остальных.
+            val byShift = channels.groupBy { channel ->
+                shiftSeconds[channel.id.value] ?: 0L
+            }
+            for ((shift, group) in byShift) {
+                val programmes = readOr<Map<String, CurrentGuideProgramme>>(emptyMap()) {
+                    epgStore.currentProgrammes(
+                        at = now.minusSeconds(shift),
+                        backHours = backHours,
+                        nextUntil = windowTo.minusSeconds(shift),
+                    )
+                }
+                if (programmes.isEmpty()) continue
+                for (channel in group) {
+                    val epgId = matched[channel.id] ?: channel.epgId?.takeIf { it.isNotBlank() }
+                        ?: continue
+                    val nowGuide = programmes[epgId] ?: continue
+                    result[channel.id] = NowProgramme(
+                        title = nowGuide.title,
+                        description = nowGuide.description,
+                        start = nowGuide.start.plusSeconds(shift),
+                        end = nowGuide.end.plusSeconds(shift),
+                        nextTitle = nowGuide.nextTitle,
+                    )
+                }
+            }
+            result
+        }
     }
 
     /**
@@ -318,13 +469,37 @@ class EpgProvider @Inject constructor(
     suspend fun epgIcons(epgIds: Set<String>): Map<String, String> =
         if (epgIds.isEmpty()) emptyMap() else runCatching { epgStore.icons(epgIds) }.getOrDefault(emptyMap())
 
+    /**
+     * Логотипы каналов из гида для каналов без своего адреса.
+     *
+     * Сбор идёт в одном месте для главного экрана и панелей плеера (правило 09.11.2026).
+     *
+     * @param channels каналы каталога;
+     * @param links соответствие каналов каталога каналам гида;
+     * @return логотипы только для каналов, у которых своего адреса не было.
+     */
+    suspend fun logos(
+        channels: List<Channel>,
+        links: Map<ChannelId, String>,
+    ): Map<ChannelId, String> {
+        val withoutLogo = channels.filter { it.logoUrl.isNullOrBlank() }
+        if (withoutLogo.isEmpty()) return emptyMap()
+        val epgIds = withoutLogo.mapNotNull { links[it.id] }.toSet()
+        if (epgIds.isEmpty()) return emptyMap()
+        val icons = epgIcons(epgIds)
+        if (icons.isEmpty()) return emptyMap()
+        return withoutLogo.mapNotNull { channel ->
+            links[channel.id]?.let { icons[it] }?.let { icon -> channel.id to icon }
+        }.toMap()
+    }
+
     /** Сколько передач в базе: экран перечитывает программу, когда это число меняется. */
     val programmeCount: Flow<Int> get() = epgStore.programmeCount
 
     /** Название канала гида — для диагностики сопоставления в журнале. */
-    suspend fun epgName(epgId: String): String? = runCatching {
-        epgStore.epgChannels().firstOrNull { it.id == epgId }?.displayName
-    }.getOrNull()
+    suspend fun epgName(epgId: String): String? =
+        cachedSnapshot?.epgChannels?.firstOrNull { it.id == epgId }?.displayName
+            ?: readOr<String?>(null) { epgStore.epgChannel(epgId)?.displayName }
 
     /** Сдвиги гида из настроек: поканальные и общий по умолчанию. */
     private suspend fun shiftSettings(): ShiftSettings = ShiftSettings(
@@ -382,14 +557,14 @@ class EpgProvider @Inject constructor(
      * @param stored сохранённые связи;
      * @param index индекс каналов гида;
      * @param covered каналы гида с передачами в окне; пусто — свежесть неизвестна;
-     * @param now текущий момент.
+     * @param realNow каналы гида с настоящей передачей сейчас (без заглушек).
      */
-    private suspend fun choose(
+    private fun choose(
         channel: Channel,
         stored: Map<ChannelId, String>,
         index: EpgIndex,
         covered: Set<String>,
-        now: Instant,
+        realNow: Set<String>,
     ): String? {
         val primary = index.primary(channel, stored)
         if (covered.isEmpty()) return primary
@@ -398,33 +573,36 @@ class EpgProvider @Inject constructor(
             primary?.takeIf { it in covered }?.let(::add)
             addAll(brandFresh)
         }
-        fresh.firstOrNull { realNow(it, now) }?.let { return it }
+        fresh.firstOrNull { it in realNow }?.let { return it }
         return primary?.takeIf { it in covered } ?: brandFresh.singleOrNull() ?: primary
     }
 
-    /** Идёт ли у канала гида настоящая передача в момент. */
-    private suspend fun realNow(epgId: String, now: Instant): Boolean {
-        val title = runCatching { epgStore.currentTitle(epgId, now) }.getOrNull() ?: return false
-        return !EpgPlaceholders.isPlaceholder(title)
-    }
+    companion object {
+        /** Глубина программы передач назад от текущего момента. */
+        const val SCHEDULE_BACK_HOURS = 12L
 
-    private companion object {
+        /** Глубина программы передач вперёд от текущего момента. */
+        const val SCHEDULE_FORWARD_HOURS = 24L
+
+        /** Сколько секунд живёт снимок гида: свежесть зависит от времени. */
+        private const val CACHE_BUCKET_SECONDS = 60L
+
         /** Глубина сверки сеток: сутки назад. */
-        const val VERIFY_HOURS = 24L
+        private const val VERIFY_HOURS = 24L
 
         /** Значение «архивной передачи нет»: прямой эфир. */
-        const val NO_START = -1L
+        private const val NO_START = -1L
 
         /** Размер пачки при параллельной нормализации имён гида. */
-        const val INDEX_CHUNK = 256
+        private const val INDEX_CHUNK = 256
 
         /** Окно поиска текущей передачи для списка каналов: шесть часов назад. */
-        const val NOW_BACK_HOURS = 6L
+        private const val NOW_BACK_HOURS = 6L
 
         /** Окно поиска текущей передачи для списка каналов: два часа вперёд. */
-        const val NOW_FORWARD_HOURS = 2L
+        private const val NOW_FORWARD_HOURS = 2L
 
         /** Окно поиска передачи на момент: сутки, столько же у экрана телепрограммы. */
-        const val MOMENT_WINDOW_HOURS = 24L
+        private const val MOMENT_WINDOW_HOURS = 24L
     }
 }

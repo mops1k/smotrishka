@@ -69,9 +69,17 @@ interface EpgDao {
     @Query("SELECT COUNT(DISTINCT channelId) FROM programmes WHERE endAt > :fromAt AND startAt < :toAt")
     suspend fun countCoveredChannels(fromAt: Long, toAt: Long): Int
 
-    /** Каналы гида, у которых есть передача в окне: по ним выбирается самый свежий гид. */
-    @Query("SELECT DISTINCT channelId FROM programmes WHERE endAt > :fromAt AND startAt < :toAt")
-    suspend fun coveredChannelIds(fromAt: Long, toAt: Long): List<String>
+    /**
+     * Каналы гида, у которых есть передача в окне: по ним выбирается самый свежий гид.
+     *
+     * Нижняя граница `startAt` задана с запасом на максимальную длительность передачи,
+     * иначе запрос не использует индекс и читает всю таблицу (как в [programmesInRange]).
+     */
+    @Query(
+        "SELECT DISTINCT channelId FROM programmes " +
+            "WHERE startAt >= :startFrom AND startAt < :toAt AND endAt > :fromAt",
+    )
+    suspend fun coveredChannelIds(fromAt: Long, toAt: Long, startFrom: Long): List<String>
 
     /** Времена начала передач канала в окне: по ним сверяются сетки двух гидов. */
     @Query("SELECT startAt FROM programmes WHERE channelId = :channelId AND startAt >= :fromAt AND startAt <= :toAt")
@@ -94,6 +102,50 @@ interface EpgDao {
             "AND startAt <= :at AND endAt > :at LIMIT 1",
     )
     suspend fun currentTitle(channelId: String, at: Long): String?
+
+    /**
+     * Названия всех передач, идущих в момент, одним запросом на весь гид.
+     *
+     * Нужно, чтобы выбор свежего гида не делал отдельный запрос на каждый канал каталога.
+     * Нижняя граница `startAt` нужна индексу и учитывает 12-часовые строки-заглушки.
+     */
+    @Query(
+        "SELECT channelId, title FROM programmes " +
+            "WHERE startAt >= :fromAt AND startAt <= :at AND endAt > :at",
+    )
+    suspend fun currentTitles(at: Long, fromAt: Long): List<CurrentProgrammeRow>
+
+    /**
+     * Текущая передача каждого канала и её следующая — одним запросом на гид.
+     *
+     * Раньше список каналов читал все передачи окна на несколько часов вперёд, чтобы найти
+     * одну текущую и одну следующую; на 3000 каналов это тысячи лишних строк и секунды
+     * ожидания. Следующая передача ищется коррелированным подзапросом по первичному ключу
+     * `(channelId, startAt)`, поэтому за пределы нужных строк запрос не выходит.
+     *
+     * @param at момент «сейчас» в времени гида;
+     * @param fromAt нижняя граница начала текущей передачи;
+     * @param nextUntil верхняя граница начала следующей передачи.
+     */
+    @Query(
+        "SELECT p.channelId AS channelId, p.title AS title, p.description AS description, " +
+            "p.startAt AS startAt, p.endAt AS endAt, " +
+            "(SELECT n.title FROM programmes n " +
+            "WHERE n.channelId = p.channelId AND n.startAt > :at AND n.startAt <= :nextUntil " +
+            "ORDER BY n.startAt LIMIT 1) AS nextTitle " +
+            "FROM programmes p " +
+            "WHERE p.startAt >= :fromAt AND p.startAt <= :at AND p.endAt > :at " +
+            "ORDER BY p.channelId, p.startAt",
+    )
+    suspend fun currentProgrammes(
+        at: Long,
+        fromAt: Long,
+        nextUntil: Long,
+    ): List<CurrentGuideProgrammeRow>
+
+    /** Канал гида по идентификатору: для диагностики и точечных запросов. */
+    @Query("SELECT * FROM epg_channels WHERE id = :id LIMIT 1")
+    suspend fun channel(id: String): EpgChannelEntity?
 
     /** Передачи, пересекающиеся с интервалом: нужно для индекса поиска. */
     @Query("SELECT * FROM programmes WHERE endAt > :fromAt AND startAt < :toAt")

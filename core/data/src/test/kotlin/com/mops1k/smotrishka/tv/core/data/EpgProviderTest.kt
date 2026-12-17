@@ -324,6 +324,37 @@ class EpgProviderTest {
     )
 
     @Test
+    fun `логотип гида не перебивает свой логотип канала`() = runTest {
+        store.merge(
+            Epg(
+                channels = listOf(
+                    EpgChannel(id = "g", displayName = "Гид", iconUrl = "http://example.test/icon.png"),
+                ),
+                programmes = emptyList(),
+            ),
+        )
+        val own = Channel(
+            id = ChannelId("own"),
+            name = "Свой",
+            streamUrl = "http://example.test/own.m3u8",
+            logoUrl = "http://example.test/own.png",
+        )
+        val without = Channel(
+            id = ChannelId("no"),
+            name = "Без",
+            streamUrl = "http://example.test/no.m3u8",
+            logoUrl = null,
+        )
+
+        val logos = provider.logos(
+            channels = listOf(own, without),
+            links = mapOf(ChannelId("own") to "g", ChannelId("no") to "g"),
+        )
+
+        assertThat(logos).containsExactly(ChannelId("no"), "http://example.test/icon.png")
+    }
+
+    @Test
     fun `играющий момент в архиве — начало передачи, в эфире — сейчас`() {
         val archiveStart = now.minusSeconds(7200)
 

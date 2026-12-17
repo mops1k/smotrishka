@@ -7,6 +7,7 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
+import androidx.work.workDataOf
 import java.util.concurrent.TimeUnit
 
 /**
@@ -35,7 +36,8 @@ class UpdateScheduler(private val workManager: WorkManager) {
      * Планирует обновление гида к концу покрытия.
      *
      * Гид обновляется за час до последней передачи в базе: так он приходит заранее и без
-     * пробела в программе. Существующая задача заменяется — срок всегда считается заново.
+     * пробела в программе. Задача работает только с программой передач и не перечитывает
+     * каталог. Существующая задача заменяется — срок всегда считается заново.
      *
      * @param delayMillis через сколько запустить обновление (0 — сразу).
      */
@@ -44,6 +46,7 @@ class UpdateScheduler(private val workManager: WorkManager) {
             GUIDE_REFRESH_NAME,
             ExistingWorkPolicy.REPLACE,
             OneTimeWorkRequestBuilder<CatalogSyncWorker>()
+                .setInputData(workDataOf(CatalogSyncWorker.KEY_MODE to CatalogSyncWorker.MODE_GUIDE))
                 .setInitialDelay(delayMillis.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
                 .setConstraints(networkConstraints())
                 .build(),
