@@ -7,7 +7,8 @@ import java.time.Instant
  * Строит адрес архивного потока по тегам catchup из плейлиста.
  *
  * Режимы:
- * - `default` — параметры `utc`/`utcend` в query (секунды эпохи);
+ * - `default` — параметры `utc`/`utcend`/`lutc` в query (секунды эпохи); `lutc` нужен
+ *   iedem, `utcend` — универсальному catchup default;
  * - `append` — начало и конец сегментами пути;
  * - `shift` — `timeshift` в минутах от текущего момента;
  * - `flussonic`/`flussonic-hls` — формат Flussonic
@@ -16,6 +17,9 @@ import java.time.Instant
  * - `catchup-source` — шаблон провайдера: подставляются `{utc}`, `{start}`, `{utcend}`,
  *   `{end}`, `{duration}` (в вариантах `${имя}` и `{имя}`), остальные плейсхолдеры
  *   остаются как есть, чтобы расхождение с провайдером было видно, а не спрятано.
+ *
+ * Query живого адреса сохраняется во всех режимах: токен в нём не теряется при сборке архива.
+ * В `catchup-source` query дописывается к query шаблона.
  *
  * Класс синхронный и не делает ввода-вывода: текущее время приходит в запросе.
  */
@@ -45,7 +49,9 @@ class ArchiveUrlBuilder {
 
         val template = archive.source?.takeIf(String::isNotBlank)
         if (template != null) {
-            return ArchiveUrlResult.Available(fillTemplate(template, start, request))
+            return ArchiveUrlResult.Available(
+                appendLiveQuery(fillTemplate(template, start, request), request.streamUrl),
+            )
         }
 
         val startEpoch = start.epochSecond
@@ -54,11 +60,14 @@ class ArchiveUrlBuilder {
 
         return when (archive.mode) {
             CatchupMode.DEFAULT -> ArchiveUrlResult.Available(
-                appendQuery(request.streamUrl, "utc=$startEpoch&utcend=$endEpoch"),
+                appendQuery(
+                    request.streamUrl,
+                    "utc=$startEpoch&utcend=$endEpoch&lutc=${request.now.epochSecond}",
+                ),
             )
 
             CatchupMode.APPEND -> ArchiveUrlResult.Available(
-                request.streamUrl.trimEnd('/') + "/" + startEpoch + "/" + endEpoch,
+                appendPath(request.streamUrl, startEpoch, endEpoch),
             )
 
             CatchupMode.SHIFT -> ArchiveUrlResult.Available(
@@ -101,21 +110,49 @@ class ArchiveUrlBuilder {
      * отбрасывается.
      */
     private fun flussonicUrl(streamUrl: String, start: Instant, request: ArchiveRequest): String {
-        val trimmed = streamUrl.trimEnd('/')
+        val (path, query) = splitQuery(streamUrl)
+        val trimmed = path.trimEnd('/')
         val base = trimmed.substringBeforeLast('/', trimmed)
         val startEpoch = start.epochSecond
         val end = request.programmeEnd
+        val suffix = query?.let { "?$it" }.orEmpty()
 
         return if (end != null && end.isAfter(request.now)) {
-            "$base/index-$startEpoch-now.m3u8"
+            "$base/index-$startEpoch-now.m3u8$suffix"
         } else {
             val endEpoch = (end ?: request.now).epochSecond
-            "$base/index-$startEpoch-${endEpoch - startEpoch}.m3u8"
+            "$base/index-$startEpoch-${endEpoch - startEpoch}.m3u8$suffix"
         }
+    }
+
+    /** Добавляет к пути архива сегменты начала и конца, не теряя query живого адреса. */
+    private fun appendPath(streamUrl: String, startEpoch: Long, endEpoch: Long): String {
+        val (path, query) = splitQuery(streamUrl)
+        val base = path.trimEnd('/')
+        val suffix = query?.let { "?$it" }.orEmpty()
+        return "$base/$startEpoch/$endEpoch$suffix"
+    }
+
+    /** Дописывает query живого адреса к готовому адресу шаблона. */
+    private fun appendLiveQuery(url: String, liveUrl: String): String {
+        val query = queryOf(liveUrl) ?: return url
+        return appendQuery(url, query)
     }
 
     private fun appendQuery(url: String, query: String): String =
         if (url.contains('?')) "$url&$query" else "$url?$query"
+
+    /** Делит адрес на путь и query, `null` — query отсутствует. */
+    private fun splitQuery(url: String): Pair<String, String?> {
+        val separator = url.indexOf('?')
+        return if (separator < 0) {
+            url to null
+        } else {
+            url.substring(0, separator) to url.substring(separator + 1)
+        }
+    }
+
+    private fun queryOf(url: String): String? = splitQuery(url).second
 
     private companion object {
         const val SECONDS_PER_DAY = 86_400L

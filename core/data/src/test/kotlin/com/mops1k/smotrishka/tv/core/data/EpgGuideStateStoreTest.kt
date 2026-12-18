@@ -64,4 +64,15 @@ class EpgGuideStateStoreTest {
 
         assertThat(store.lastFetched("iptvx.one")).isNull()
     }
+
+    @Test
+    fun `очистка забывает отметки всех гидов`() = runTest {
+        store.markFetched("epg.one", Instant.parse("2026-11-05T09:00:00Z"))
+        store.markFetched("iptvx.one", Instant.parse("2026-11-05T09:30:00Z"))
+
+        store.clear()
+
+        assertThat(store.lastFetched("epg.one")).isNull()
+        assertThat(store.lastFetched("iptvx.one")).isNull()
+    }
 }

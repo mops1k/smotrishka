@@ -1,7 +1,5 @@
 package com.mops1k.smotrishka.tv.ui.settings
 
-import android.content.Intent
-import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -58,7 +56,6 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -76,6 +73,7 @@ import com.mops1k.smotrishka.tv.core.designsystem.theme.TvRadius
 import com.mops1k.smotrishka.tv.core.designsystem.theme.TvType
 import com.mops1k.smotrishka.tv.core.model.EpgGuide
 import com.mops1k.smotrishka.tv.ui.common.LocalToastController
+import com.mops1k.smotrishka.tv.ui.common.consumeTaps
 import com.mops1k.smotrishka.tv.ui.player.AspectModes
 import com.mops1k.smotrishka.tv.ui.shell.AppShell
 import com.mops1k.smotrishka.tv.ui.shell.ShellDestination
@@ -129,37 +127,15 @@ fun SettingsScreen(
     val watchNextLimit by viewModel.watchNextLimit.collectAsStateWithLifecycle()
     var guideDialog by remember { mutableStateOf(false) }
     val toast = LocalToastController.current
-    val context = LocalContext.current
 
     BackHandler(onBack = onBack)
 
-    // Импорт плейлиста файлом: системный проводник, затем разбор содержимого.
+    // Импорт плейлиста файлом: системный проводник, затем чтение вне главного потока.
     val pickPlaylist = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
-            // Persistable-разрешение: файл остаётся источником и перечитывается после
-            // перезапуска приложения.
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                )
-            }
-            val resolver = context.contentResolver
-            val text = runCatching {
-                resolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
-            }.getOrElse { error ->
-                android.util.Log.e("SmotrishkaSync", "read playlist file failed", error)
-                ""
-            }
-            val name = runCatching {
-                resolver.query(uri, null, null, null, null)?.use { cursor ->
-                    val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (index >= 0 && cursor.moveToFirst()) cursor.getString(index) else null
-                }
-            }.getOrNull()
-            viewModel.importPlaylist(text, name, uri.toString())
+            viewModel.importPlaylistFromFile(uri)
         }
     }
 
@@ -1210,7 +1186,7 @@ private fun AddGuideDialog(
                 modifier = Modifier
                     .widthIn(max = 520.dp)
                     .fillMaxWidth()
-                    .clickable(enabled = false) {}
+                    .consumeTaps()
                     .clip(shape)
                     .background(TvColors.dialogBg)
                     .border(1.dp, TvColors.lineStrong, shape)

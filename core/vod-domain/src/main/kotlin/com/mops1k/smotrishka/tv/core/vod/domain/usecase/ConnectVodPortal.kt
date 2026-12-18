@@ -20,8 +20,9 @@ import kotlinx.coroutines.flow.first
  *
  * Порядок важен: сначала проверка порталом, и только потом сохранение. Сохранять непроверенную
  * пару нельзя — по сохранённому состоянию интерфейс показывает пункт «Медиатека».
- * При смене портала избранное и история просмотра сбрасываются: идентификаторы принадлежат
- * конкретному порталу, и от другой подписки они означали бы чужие фильмы.
+ * При смене портала (адрес или ключ) избранное и история просмотра сбрасываются: идентификаторы
+ * принадлежат конкретному порталу, и от другой подписки они означали бы чужие фильмы. Неудачная
+ * проверка подтверждённое подключение не затирает, а возврат к прежнему порталу сохраняет данные.
  *
  * @param portalPort проверка портала;
  * @param configPort хранилище подключения;
@@ -64,7 +65,10 @@ class ConnectVodPortal(
             }
 
             is VodResult.Failure -> {
-                configPort.saveFailed(config, result.failure)
+                // Неудачная проверка не должна затирать подтверждённое подключение.
+                if (configPort.status.first() !is VodPortalStatus.Connected) {
+                    configPort.saveFailed(config, result.failure)
+                }
                 eventBus.publish(
                     VodPortalRejected(failure = result.failure, occurredAtMillis = clock.nowMillis()),
                 )
@@ -73,14 +77,14 @@ class ConnectVodPortal(
         }
     }
 
-    /** Отличается ли новый портал от уже подключённого. */
+    /**
+     * Отличается ли новый портал от последнего успешного подключения.
+     *
+     * Сравниваем именно идентичность успешного подключения: неудачная попытка ничего не меняет,
+     * а тот же адрес с другим ключом — уже другой портал.
+     */
     private suspend fun isOtherPortal(config: VodPortalConfig): Boolean {
-        val current = configPort.status.first()
-        val connectedUrl = when (current) {
-            is VodPortalStatus.Connected -> current.config.url
-            is VodPortalStatus.Failed -> current.config.url
-            VodPortalStatus.NotConfigured -> null
-        }
-        return connectedUrl != null && connectedUrl != config.url
+        val previous = configPort.lastConnectedIdentity() ?: return false
+        return previous != config.identity
     }
 }

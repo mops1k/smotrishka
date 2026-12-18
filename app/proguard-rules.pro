@@ -10,6 +10,12 @@
 }
 -keep,allowobfuscation @interface com.google.gson.annotations.SerializedName
 
+# StreamHeaders лежит в core:model без зависимости от Gson, поэтому его поля
+# защищаем правилом, а не аннотацией: имена входят в сохранённый headersJson.
+-keepclassmembers class com.mops1k.smotrishka.tv.core.model.StreamHeaders {
+    <fields>;
+}
+
 # Room: сгенерированный код обращается к сущностям и DAO по именам.
 -keep class * extends androidx.room.RoomDatabase { *; }
 -keep @androidx.room.Entity class * { *; }

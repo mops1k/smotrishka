@@ -159,6 +159,7 @@ fun AppNavHost(
         currentRoute?.startsWith("player") != true
     var promptShown by rememberSaveable { mutableStateOf(false) }
     var promptVisible by remember { mutableStateOf(false) }
+    var searchRequested by remember { mutableStateOf(false) }
 
     LaunchedEffect(available, promptAllowed) {
         if (promptAllowed && available != null && !available.dismissed && !promptShown) {
@@ -170,6 +171,20 @@ fun AppNavHost(
     // Сообщения обновления: «Доступно обновление 0.2.0», «Обновление скачивается только по Wi-Fi».
     LaunchedEffect(updateViewModel) {
         updateViewModel.messages.collect { message -> toast.show(message) }
+    }
+
+    // Кнопка «Поиск» на пульте обрабатывается в навигации: с любого экрана, где есть главный,
+    // возвращаемся на него и открываем поиск. Раньше событие слушал только HomeScreen и вне
+    // главного экрана запрос терялся. На онбординге искать нечего — запрос игнорируется.
+    LaunchedEffect(navController) {
+        SearchShortcut.requests.collect {
+            val homeExists = runCatching { navController.getBackStackEntry(Route.HOME) }.isSuccess
+            if (!homeExists) return@collect
+            if (navController.currentDestination?.route != Route.HOME) {
+                navController.popBackStack(Route.HOME, false)
+            }
+            searchRequested = true
+        }
     }
 
     CompositionLocalProvider(LocalUpdateBadge provides updateBadge) {
@@ -213,6 +228,8 @@ fun AppNavHost(
                         onOpenVodFavorites = {
                             navController.navigate(Route.VOD_FAVORITES) { launchSingleTop = true }
                         },
+                        searchRequested = searchRequested,
+                        onSearchRequestHandled = { searchRequested = false },
                         requestedSection = entry.savedStateHandle.get<String>(SECTION_REQUEST_KEY),
                         onSectionRequestHandled = {
                             entry.savedStateHandle.remove<String>(SECTION_REQUEST_KEY)

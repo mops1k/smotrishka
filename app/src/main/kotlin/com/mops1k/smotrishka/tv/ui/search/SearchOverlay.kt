@@ -59,6 +59,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import com.mops1k.smotrishka.tv.core.data.SearchHit
 import com.mops1k.smotrishka.tv.core.data.SearchHitKind
 import com.mops1k.smotrishka.tv.core.designsystem.component.tvFocusRing
+import com.mops1k.smotrishka.tv.ui.common.consumeTaps
 
 /**
  * Оверлей поиска по каналам: диалог 650 dp, поле 16 sp, фокус сразу в поле.
@@ -67,7 +68,7 @@ import com.mops1k.smotrishka.tv.core.designsystem.component.tvFocusRing
  *
  * @param query текущая строка поиска;
  * @param onQueryChange ввод;
- * @param results найденные каналы, категории и передачи;
+ * @param results найденные каналы, категории и текущие передачи;
  * @param onPick выбор результата;
  * @param onClose закрыть поиск и сбросить запрос;
  * @param onSubmit применить запрос: окно закрывается, список каналов показывает найденное;
@@ -105,7 +106,7 @@ fun SearchOverlay(
                     .widthIn(max = 650.dp)
                     .fillMaxWidth(0.9f)
                     // Клик по самому диалогу не должен закрывать поиск.
-                    .clickable(enabled = false) {}
+                    .consumeTaps()
                     .clip(shape)
                     .background(TvColors.dialogBg)
                     .border(1.dp, TvColors.lineStrong, shape)
@@ -164,7 +165,7 @@ fun SearchOverlay(
 }
 
 /**
- * Список найденного: категории, каналы и передачи одной лентой.
+ * Список найденного: категории, каналы и текущие передачи одной лентой.
  *
  * @param results результаты поиска;
  * @param onPick выбор строки.

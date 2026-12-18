@@ -5,8 +5,10 @@ import com.mops1k.smotrishka.tv.core.data.CatalogStore
 import com.mops1k.smotrishka.tv.core.data.CatalogUpdater
 import com.mops1k.smotrishka.tv.core.data.EpgStore
 import com.mops1k.smotrishka.tv.core.data.PlayerSettingsStore
+import com.mops1k.smotrishka.tv.core.data.RedactedUrl
 import com.mops1k.smotrishka.tv.core.playlist.M3uParseResult
 import com.mops1k.smotrishka.tv.core.playlist.M3uParser
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -69,8 +71,13 @@ class PlaylistImporter @Inject constructor(
                         }
                     }
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
-                Log.e("SmotrishkaSync", "import failed", e)
+                Log.e(
+                    "SmotrishkaSync",
+                    "import failed: ${e::class.simpleName}: ${RedactedUrl.text(e.message)}",
+                )
                 _status.value = "Импорт не удался: ${e.message ?: "ошибка"}"
             } finally {
                 _running.value = false
@@ -109,11 +116,11 @@ class PlaylistImporter @Inject constructor(
         // У каждого плейлиста своя программа передач; если ссылки нет, программу соберут
         // гиды пользователя из настроек — у них тот же путь, что у фонового обновления.
         val epgUrl = playlist.epgUrl?.takeIf { it.isNotBlank() }
-        Log.d("SmotrishkaSync", "import epg source=$epgUrl")
+        Log.d("SmotrishkaSync", "import epg source=${epgUrl?.let(RedactedUrl::of) ?: "нет"}")
         // Даже если гид с этим адресом уже свежий, у нового плейлиста другой набор каналов:
         // перекачиваем его заново, но старую программу не стираем до загрузки новой.
         val result = catalogUpdater.updateEpgOnly(epgUrl, forceRefresh = true)
-        Log.d("SmotrishkaSync", "import epg result=$result")
+        Log.d("SmotrishkaSync", "import epg result=${RedactedUrl.text(result.toString())}")
 
         _status.value = when (result) {
             is com.mops1k.smotrishka.tv.core.data.UpdateResult.Success ->

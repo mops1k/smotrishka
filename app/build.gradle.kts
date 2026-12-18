@@ -183,6 +183,7 @@ dependencies {
     testImplementation(libs.androidx.test.core)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.androidx.room.testing)
+    testImplementation(libs.androidx.work.testing)
     testImplementation(libs.okhttp.mockwebserver)
     testImplementation(libs.turbine)
 
@@ -193,4 +194,133 @@ dependencies {
 // исходники есть, а тестов нет, и валит задачу. Пустой прогон до появления тестов допустим.
 tasks.withType<Test>().configureEach {
     failOnNoDiscoveredTests.set(false)
+}
+
+val releaseGsonFields = mapOf(
+    "com.mops1k.smotrishka.tv.core.data.update.GithubReleasesClient\$ReleaseJson" to
+        listOf("tagName", "draft", "prerelease", "assets"),
+    "com.mops1k.smotrishka.tv.core.data.update.GithubReleasesClient\$AssetJson" to
+        listOf("name", "downloadUrl", "size"),
+    "com.mops1k.smotrishka.tv.core.data.backup.SettingsBackup" to
+        listOf("schema", "exportedAtMillis", "source", "player", "guides", "favorites", "vod", "update"),
+    "com.mops1k.smotrishka.tv.core.data.backup.SettingsBackup\$Source" to
+        listOf("kind", "url", "name", "code", "server", "username", "password"),
+    "com.mops1k.smotrishka.tv.core.data.backup.SettingsBackup\$Player" to
+        listOf(
+            "bufferSeconds", "osdHideSeconds", "videoQuality", "recoveryDelaySeconds",
+            "audioLanguage", "dataSaver", "watchNextEnabled", "watchNextLimit",
+            "epgWindowHours", "archiveDepthHours", "aspectMode", "directStream",
+        ),
+    "com.mops1k.smotrishka.tv.core.data.backup.SettingsBackup\$Guide" to
+        listOf("url", "name"),
+    "com.mops1k.smotrishka.tv.core.data.backup.SettingsBackup\$Vod" to
+        listOf("url", "key", "favorites"),
+    "com.mops1k.smotrishka.tv.core.data.backup.SettingsBackup\$Favorite" to
+        listOf(
+            "titleId", "title", "year", "posterUrl", "previewPosterUrl", "description",
+            "kind", "durationSeconds", "isFhd", "is4k", "isHdr", "ageLimit", "addedAtMillis",
+        ),
+    "com.mops1k.smotrishka.tv.core.data.backup.SettingsBackup\$Update" to
+        listOf("includePrereleases", "wifiOnly"),
+    "com.mops1k.smotrishka.tv.core.model.StreamHeaders" to
+        listOf("userAgent", "referrer", "headers"),
+)
+
+/**
+ * Проверяет, что R8 сохранил поля Gson-моделей release-сборки.
+ *
+ * Mapping — результат R8, доступный без установки APK. Аннотации и keep-правила
+ * отвечают за имена JSON, а эта задача ловит исчезновение самих полей. Берём
+ * mapping прямо из `minifyReleaseWithR8`, а не из `outputs`: проверка не должна
+ * пересобирать APK и менять подпись release в release-workflow.
+ */
+tasks.register("verifyReleaseGson") {
+    group = "verification"
+    description = "Проверяет, что R8 сохранил поля Gson-моделей"
+    dependsOn("minifyReleaseWithR8")
+
+    val mappingFile = layout.buildDirectory.file(
+        "intermediates/mapping/release/minifyReleaseWithR8/mapping.txt",
+    )
+    val seedsFile = layout.buildDirectory.file("outputs/mapping/release/seeds.txt")
+
+    doLast {
+        val mapping = mappingFile.get().asFile
+        check(mapping.isFile) { "Не найден mapping R8: ${mapping.path}" }
+
+        val wanted = releaseGsonFields.keys
+        val blocks = mutableMapOf<String, StringBuilder>()
+        var current: String? = null
+
+        mapping.readLines().forEach { line ->
+            if (line.isNotEmpty() && !line.startsWith(" ") && !line.startsWith("#")) {
+                val className = line.substringBefore(" -> ")
+                if (line.endsWith(":") && line.contains(" -> ") && className in wanted) {
+                    current = className
+                    blocks[className] = StringBuilder()
+                } else {
+                    current = null
+                }
+            } else {
+                current?.let { className ->
+                    blocks.getValue(className).appendLine(line)
+                }
+            }
+        }
+
+        val fieldLine = Regex("""^\s{4}.+?\s([\w$]+) -> (\S+)$""", RegexOption.MULTILINE)
+        val failures = mutableListOf<String>()
+        val streamHeaders = "com.mops1k.smotrishka.tv.core.model.StreamHeaders"
+
+        releaseGsonFields
+            .filterKeys { it != streamHeaders }
+            .forEach { (className, expectedFields) ->
+                val block = blocks[className]
+                if (block == null) {
+                    failures += "$className: класс отсутствует в mapping"
+                    return@forEach
+                }
+                val actualFields = fieldLine.findAll(block)
+                    .associate { match -> match.groupValues[1] to match.groupValues[2] }
+
+                expectedFields.forEach { field ->
+                    if (field !in actualFields) {
+                        failures += "$className: поле $field не сохранено"
+                    }
+                }
+            }
+
+        // StreamHeaders защищён keep-правилом без allowobfuscation: R8 не пишет
+        // сохранившиеся под прежними именами поля в mapping, но они есть в seeds.
+        blocks[streamHeaders]?.let { block ->
+            fieldLine.findAll(block)
+                .filter { match -> match.groupValues[1] in releaseGsonFields.getValue(streamHeaders) }
+                .forEach { match ->
+                    val source = match.groupValues[1]
+                    val target = match.groupValues[2]
+                    if (source != target) {
+                        failures += "$streamHeaders: поле $source переименовано в $target"
+                    }
+                }
+        } ?: run {
+            failures += "$streamHeaders: класс отсутствует в mapping"
+        }
+
+        val seeds = seedsFile.get().asFile
+        check(seeds.isFile) { "Не найден seeds R8: ${seeds.path}" }
+        val seedText = seeds.readText()
+        releaseGsonFields.getValue(streamHeaders).forEach { field ->
+            val seedPattern = Regex(
+                "^${Regex.escape(streamHeaders)}: [^(]* ${Regex.escape(field)}$",
+                RegexOption.MULTILINE,
+            )
+            if (!seedPattern.containsMatchIn(seedText)) {
+                failures += "$streamHeaders: поле $field не сохранено"
+            }
+        }
+
+        check(failures.isEmpty()) {
+            "R8 не сохранил JSON-контракты:\n" + failures.joinToString("\n")
+        }
+    }
 }

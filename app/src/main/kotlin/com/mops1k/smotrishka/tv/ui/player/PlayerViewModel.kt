@@ -37,6 +37,7 @@ import java.time.Clock
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import javax.inject.Inject
+import com.mops1k.smotrishka.tv.core.data.runCatchingCancellable
 
 /**
  * Экран плеера: берёт канал из каталога, текущую передачу из EPG и настройку буфера.
@@ -188,9 +189,9 @@ class PlayerViewModel @Inject constructor(
      */
     private suspend fun logoUrls(channels: List<Channel>): Map<String, String> {
         if (channels.none { it.logoUrl.isNullOrBlank() }) return emptyMap()
-        val links = runCatching { epgProvider.links(channels, clock.instant()) }
+        val links = runCatchingCancellable { epgProvider.links(channels, clock.instant()) }
             .getOrDefault(emptyMap())
-        return runCatching { epgProvider.logos(channels, links) }
+        return runCatchingCancellable { epgProvider.logos(channels, links) }
             .getOrDefault(emptyMap())
             .mapKeys { (channelId, _) -> channelId.value }
     }
@@ -370,7 +371,7 @@ class PlayerViewModel @Inject constructor(
         viewModelScope.launch { recentChannels.remember(channelId) }
     }
 
-    private suspend fun buildState(): PlayerUiState = runCatching { loadState() }.getOrElse { error ->
+    private suspend fun buildState(): PlayerUiState = runCatchingCancellable { loadState() }.getOrElse { error ->
         PlayerUiState.Error("Не удалось открыть канал: ${error.message ?: "неизвестная ошибка"}")
     }
 
@@ -394,24 +395,17 @@ class PlayerViewModel @Inject constructor(
             return PlayerUiState.Error("У этого канала нет архива")
         }
 
-        val streamUrl = if (isArchive) {
-            archiveStreamUrl(
-                base = channel.streamUrl.substringBefore('?'),
-                start = Instant.ofEpochSecond(startEpochSeconds),
-            )
-        } else {
-            channel.streamUrl
-        }
-
         return PlayerUiState.Content(
             channelId = channel.id,
             title = channel.name,
-            streamUrl = streamUrl,
+            streamUrl = channel.streamUrl,
             logoUrl = channel.logoUrl,
             programmeTitle = programme?.title,
             programmeStart = programme?.start,
             programmeEnd = programme?.end,
             archiveAvailable = channel.archive != null,
+            archive = channel.archive,
+            headers = channel.headers,
             isArchive = isArchive,
         )
     }
@@ -453,19 +447,5 @@ class PlayerViewModel @Inject constructor(
 
         /** Как часто пересчитываем передачи в оверлеях, пока экран открыт. */
         private const val CHANNEL_LIST_REFRESH_MS = 20_000L
-    }
-
-    /** Адрес архивного потока: провайдер ждёт `utc` (начало) и `lutc` (сейчас). */
-    /**
-     * Адрес архивной передачи.
-     *
-     * Контракт провайдера (проверено по запросу рабочего плеера): `utc` — начало окна,
-     * `lutc` — текущий момент. Без `lutc` провайдер отдаёт прямой эфир вместо архива.
-     */
-    private fun archiveStreamUrl(base: String, start: Instant): String {
-        // Адрес должен быть стабильным: lutc подставляется в момент запроса в ArchiveRecorder,
-        // иначе каждое обновление программы меняло streamUrl и экран перезапускал архив.
-        val separator = if (base.contains('?')) '&' else '?'
-        return "$base${separator}utc=${start.epochSecond}"
     }
 }

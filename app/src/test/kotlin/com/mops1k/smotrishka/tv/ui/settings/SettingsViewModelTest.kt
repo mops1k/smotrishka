@@ -5,8 +5,14 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import androidx.work.Configuration
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import androidx.work.testing.SynchronousExecutor
+import androidx.work.testing.WorkManagerTestInitHelper
 import com.google.common.truth.Truth.assertThat
 import com.mops1k.smotrishka.tv.core.data.AesGcmSecretCipher
 import com.mops1k.smotrishka.tv.core.data.CatalogStore
@@ -26,11 +32,13 @@ import com.mops1k.smotrishka.tv.core.data.SecretStore
 import com.mops1k.smotrishka.tv.core.data.SmotrishkaDatabase
 import com.mops1k.smotrishka.tv.core.data.SourceRepository
 import com.mops1k.smotrishka.tv.core.data.SyncStatusStore
+import com.mops1k.smotrishka.tv.core.data.UpdateScheduler
 import com.mops1k.smotrishka.tv.core.model.Category
 import com.mops1k.smotrishka.tv.core.model.Channel
 import com.mops1k.smotrishka.tv.core.model.ChannelId
 import com.mops1k.smotrishka.tv.core.model.Playlist
 import com.mops1k.smotrishka.tv.core.model.PlaylistSource
+import com.mops1k.smotrishka.tv.ui.common.DocumentFileIo
 import com.mops1k.smotrishka.tv.ui.home.RecordingWatchNextSync
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -82,6 +90,8 @@ class SettingsViewModelTest {
     private lateinit var server: MockWebServer
     private lateinit var scope: CoroutineScope
     private lateinit var watchNextSync: RecordingWatchNextSync
+    private lateinit var scheduler: UpdateScheduler
+    private lateinit var workManager: WorkManager
 
     /** Созданные ViewModel: их скоупы гасим до resetMain, иначе корутины переживут тест. */
     private val viewModels = mutableListOf<ViewModel>()
@@ -111,6 +121,13 @@ class SettingsViewModelTest {
 
         server = MockWebServer()
         server.start()
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        WorkManagerTestInitHelper.initializeTestWorkManager(
+            context,
+            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
+        )
+        workManager = WorkManager.getInstance(context)
+        scheduler = UpdateScheduler(workManager)
         val httpClient = OkHttpClient()
         val httpText = HttpTextClient(httpClient)
         val loader = PlaylistSourceLoader(
@@ -149,7 +166,6 @@ class SettingsViewModelTest {
         sourceRepository = repository,
         playerSettingsStore = settingsStore,
         catalogUpdater = catalogUpdater,
-        epgStore = epgStore,
         syncStatusStore = syncStatusStore,
         catalogStore = catalogStore,
         parser = com.mops1k.smotrishka.tv.core.playlist.M3uParser(),
@@ -165,6 +181,11 @@ class SettingsViewModelTest {
         epgGuideValidator = guideValidator,
         watchNextSync = watchNextSync,
         epgUpdater = com.mops1k.smotrishka.tv.epg.EpgUpdater(catalogUpdater),
+        updateScheduler = scheduler,
+        documentFileIo = DocumentFileIo(
+            ApplicationProvider.getApplicationContext(),
+            Dispatchers.IO,
+        ),
     ).also { viewModels += it }
 
     @Test
@@ -282,6 +303,30 @@ class SettingsViewModelTest {
 
         val playlist = catalogStore.playlist()
         assertThat(playlist.channels.map { it.name }).containsExactly("Новый канал")
+    }
+
+    @Test
+    fun `ручное обновление отменяет отложенный фоновый syncNow`() = runTest {
+        scheduler.syncNow()
+        repository.save(PlaylistSource.M3uUrl(url = server.url("/list.m3u").toString()), "Ссылка")
+        server.enqueue(
+            MockResponse().setBody(
+                """
+                #EXTM3U
+                #EXTINF:-1,Новый канал
+                http://example.com/new/index.m3u8
+                """.trimIndent(),
+            ),
+        )
+
+        val viewModel = viewModel()
+        viewModel.updateData()
+
+        assertThat(viewModel.status.first { it != null }).contains("Каталог обновлён")
+        val states = workManager.getWorkInfosForUniqueWork(UpdateScheduler.ONE_SHOT_NAME)
+            .get()
+            .map { it.state }
+        assertThat(states).containsExactly(WorkInfo.State.CANCELLED)
     }
 
     @Test

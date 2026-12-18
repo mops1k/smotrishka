@@ -1,6 +1,7 @@
 package com.mops1k.smotrishka.tv.ui.player
 
 import com.google.common.truth.Truth.assertThat
+import com.mops1k.smotrishka.tv.core.model.StreamHeaders
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
@@ -205,8 +206,76 @@ class LiveBufferLoaderTest {
         assertThat(states).isEmpty()
     }
 
-    private fun loader(waitLimitMs: Long = 2_000) =
-        LiveBufferLoader(client, cacheDir, waitLimitMs = waitLimitMs, pollDelayMs = 10)
+    @Test
+    fun `заголовки канала уходят в плейлист и сегмент`() = runBlocking {
+        val timestamp = FIRST_TIMESTAMP
+        val requests = mutableListOf<RecordedRequest>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                requests += request
+                return if (request.path.orEmpty().endsWith(".m3u8")) {
+                    MockResponse().setBody(playlistOf(timestamp))
+                } else {
+                    MockResponse().setBody(Buffer().write(ByteArray(VALID_SEGMENT_BYTES)))
+                }
+            }
+        }
+        val headers = StreamHeaders(
+            userAgent = "TestPlayer/1.0",
+            referrer = "http://ref.example.com/",
+            headers = mapOf("Cookie" to "session=abc"),
+        )
+        var segments = 0
+
+        loader(headers = headers).load(
+            streamUrl = server.url("/live.m3u8").toString(),
+            onSegment = { _, _ -> segments++ },
+            isActive = { segments == 0 },
+        )
+
+        val playlist = requests.first { it.path.orEmpty().endsWith(".m3u8") }
+        val segment = requests.first { !it.path.orEmpty().endsWith(".m3u8") }
+        listOf(playlist, segment).forEach { request ->
+            assertThat(request.getHeader("User-Agent")).isEqualTo("TestPlayer/1.0")
+            assertThat(request.getHeader("Referer")).isEqualTo("http://ref.example.com/")
+            assertThat(request.getHeader("Cookie")).isEqualTo("session=abc")
+        }
+    }
+
+    @Test
+    fun `старые seg-файлы удаляются при старте загрузчика`() = runBlocking {
+        val stale = File(cacheDir, "seg-123.ts").apply { writeText("old") }
+        val other = File(cacheDir, "keep.txt").apply { writeText("keep") }
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                if (request.path.orEmpty().endsWith(".m3u8")) {
+                    MockResponse().setBody(playlistOf(FIRST_TIMESTAMP))
+                } else {
+                    MockResponse().setBody(Buffer().write(ByteArray(VALID_SEGMENT_BYTES)))
+                }
+        }
+        var segments = 0
+
+        loader().load(
+            streamUrl = server.url("/live.m3u8").toString(),
+            onSegment = { _, _ -> segments++ },
+            isActive = { segments == 0 },
+        )
+
+        assertThat(stale.exists()).isFalse()
+        assertThat(other.exists()).isTrue()
+    }
+
+    private fun loader(
+        waitLimitMs: Long = 2_000,
+        headers: StreamHeaders? = null,
+    ) = LiveBufferLoader(
+        client,
+        cacheDir,
+        waitLimitMs = waitLimitMs,
+        pollDelayMs = 10,
+        headers = headers,
+    )
 
     private fun noAnswer() = object : Dispatcher() {
         override fun dispatch(request: RecordedRequest): MockResponse =

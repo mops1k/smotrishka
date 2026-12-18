@@ -330,7 +330,7 @@ class EpgProvider @Inject constructor(
     ): Map<ChannelId, NowProgramme> {
         if (channels.isEmpty()) return emptyMap()
         val matched = links
-            ?: runCatching { links(channels, now) }.getOrDefault(emptyMap())
+            ?: runCatchingCancellable { links(channels, now) }.getOrDefault(emptyMap())
         val shiftSettings = shiftSettings()
         val shiftSeconds = channels.associate { channel ->
             channel.id.value to
@@ -388,7 +388,7 @@ class EpgProvider @Inject constructor(
         val epgId = epgId(channel, guideMoment)
             ?: channel.epgId?.takeIf { it.isNotBlank() }
             ?: return null
-        val schedule = runCatching {
+        val schedule = runCatchingCancellable {
             epgStore.programmes(
                 channelId = epgId,
                 from = guideMoment.minus(MOMENT_WINDOW_HOURS, ChronoUnit.HOURS),
@@ -467,7 +467,7 @@ class EpgProvider @Inject constructor(
 
     /** Иконки каналов гида: у каталога провайдера своих адресов логотипов часто нет. */
     suspend fun epgIcons(epgIds: Set<String>): Map<String, String> =
-        if (epgIds.isEmpty()) emptyMap() else runCatching { epgStore.icons(epgIds) }.getOrDefault(emptyMap())
+        if (epgIds.isEmpty()) emptyMap() else runCatchingCancellable { epgStore.icons(epgIds) }.getOrDefault(emptyMap())
 
     /**
      * Логотипы каналов из гида для каналов без своего адреса.
@@ -503,8 +503,8 @@ class EpgProvider @Inject constructor(
 
     /** Сдвиги гида из настроек: поканальные и общий по умолчанию. */
     private suspend fun shiftSettings(): ShiftSettings = ShiftSettings(
-        own = runCatching { settingsStore.epgShifts.first() }.getOrDefault(emptyMap()),
-        default = runCatching { settingsStore.globalEpgShift.first() }.getOrDefault(0),
+        own = runCatchingCancellable { settingsStore.epgShifts.first() }.getOrDefault(emptyMap()),
+        default = runCatchingCancellable { settingsStore.globalEpgShift.first() }.getOrDefault(0),
     )
 
     /** Сдвиги гида в часах: поканальные и общий по умолчанию. */
@@ -526,7 +526,7 @@ class EpgProvider @Inject constructor(
         if (primary == chosen) return chosen
         // Сверяем прошедшие сутки: у привязанного гида свежих передач нет по определению,
         // но за прошлый период сетка обычно есть.
-        val same = runCatching {
+        val same = runCatchingCancellable {
             epgStore.sameSchedule(
                 first = primary,
                 second = chosen,

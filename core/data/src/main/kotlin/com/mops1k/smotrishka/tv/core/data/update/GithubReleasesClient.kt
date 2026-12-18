@@ -4,6 +4,7 @@ import com.google.gson.Gson
 import com.google.gson.annotations.SerializedName
 import com.mops1k.smotrishka.tv.core.data.HttpTextClient
 import com.mops1k.smotrishka.tv.core.data.HttpTextResult
+import com.mops1k.smotrishka.tv.core.data.limitLabel
 
 /**
  * Список релизов приложения из GitHub API.
@@ -45,6 +46,10 @@ class GithubReleasesClient(
             )
 
             HttpTextResult.EmptyBody -> return ReleasesResult.Failure("GitHub вернул пустой ответ")
+
+            is HttpTextResult.TooLarge -> return ReleasesResult.Failure(
+                "Ответ GitHub слишком большой: допустимый размер ${limitLabel(response.maxBytes)}",
+            )
         }
 
         val releases = runCatching { parse(text, includePrereleases) }.getOrNull()
@@ -78,15 +83,15 @@ class GithubReleasesClient(
 
     private data class ReleaseJson(
         @SerializedName("tag_name") val tagName: String = "",
-        val draft: Boolean = false,
-        val prerelease: Boolean = false,
-        val assets: List<AssetJson>? = null,
+        @SerializedName("draft") val draft: Boolean = false,
+        @SerializedName("prerelease") val prerelease: Boolean = false,
+        @SerializedName("assets") val assets: List<AssetJson>? = null,
     )
 
     private data class AssetJson(
-        val name: String? = null,
+        @SerializedName("name") val name: String? = null,
         @SerializedName("browser_download_url") val downloadUrl: String? = null,
-        val size: Long? = null,
+        @SerializedName("size") val size: Long? = null,
     )
 
     private companion object {

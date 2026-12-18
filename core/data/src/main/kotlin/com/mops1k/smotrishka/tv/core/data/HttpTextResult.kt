@@ -17,4 +17,7 @@ sealed interface HttpTextResult {
 
     /** Ответ пришёл, но тело пустое. */
     data object EmptyBody : HttpTextResult
+
+    /** Ответ больше допустимого размера: тело не читалось целиком. */
+    data class TooLarge(val maxBytes: Long) : HttpTextResult
 }

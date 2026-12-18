@@ -25,4 +25,7 @@ sealed interface VodFailure {
 
     /** Ответ пришёл, но разобрать его не удалось. */
     data object BadFormat : VodFailure
+
+    /** Ответ портала больше допустимого размера и не читался целиком. */
+    data class ResponseTooLarge(val maxBytes: Long) : VodFailure
 }

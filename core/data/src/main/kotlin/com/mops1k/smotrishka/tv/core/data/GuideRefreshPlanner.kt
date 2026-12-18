@@ -33,10 +33,10 @@ class GuideRefreshPlanner @Inject constructor(
         now: Instant = Instant.now(),
         scheduleImmediate: Boolean = true,
     ): Long {
-        val unfinished = runCatching { importTracker.unfinished() }.getOrDefault(emptyList())
+        val unfinished = runCatchingCancellable { importTracker.unfinished() }.getOrDefault(emptyList())
         val delay = GuideRefreshPolicy.delayMillis(
             now = now,
-            coverageEnd = runCatching { epgStore.coverageEnd() }.getOrNull(),
+            coverageEnd = runCatchingCancellable { epgStore.coverageEnd() }.getOrNull(),
             hasUnfinishedImport = unfinished.isNotEmpty(),
         )
         if (delay == 0L) {

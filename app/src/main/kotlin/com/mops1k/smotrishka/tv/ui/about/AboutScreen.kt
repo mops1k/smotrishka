@@ -62,6 +62,7 @@ import com.mops1k.smotrishka.tv.core.designsystem.theme.TvDimens
 import com.mops1k.smotrishka.tv.core.designsystem.theme.TvRadius
 import com.mops1k.smotrishka.tv.core.designsystem.theme.TvType
 import com.mops1k.smotrishka.tv.ui.common.LocalToastController
+import com.mops1k.smotrishka.tv.ui.common.consumeTaps
 import com.mops1k.smotrishka.tv.ui.shell.AppShell
 import com.mops1k.smotrishka.tv.ui.shell.ShellDestination
 import com.mops1k.smotrishka.tv.update.UpdateState
@@ -179,8 +180,8 @@ fun AboutScreen(
                     subtitle = "Настройки, каналы, избранное и архив — в один файл",
                 ) {
                     Text(
-                        text = "Файл резервной копии содержит источник в открытом виде: ссылку, " +
-                            "код или логин и пароль. Его не стоит публиковать.",
+                        text = "Файл резервной копии содержит источник и ключ медиатеки в открытом " +
+                            "виде: ссылку, код, логин и пароль. Храните его как пароль и не пересылайте.",
                         style = TvType.caption,
                         color = TvColors.fieldLabel,
                     )
@@ -635,7 +636,7 @@ private fun ImportConfirmDialog(onConfirm: () -> Unit, onCancel: () -> Unit) {
                 modifier = Modifier
                     .widthIn(max = 560.dp)
                     .fillMaxWidth()
-                    .clickable(enabled = false) {}
+                    .consumeTaps()
                     .clip(shape)
                     .background(TvColors.dialogBg)
                     .border(1.dp, TvColors.lineStrong, shape)

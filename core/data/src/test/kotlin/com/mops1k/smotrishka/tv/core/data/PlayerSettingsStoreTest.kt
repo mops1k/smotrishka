@@ -206,23 +206,8 @@ class PlayerSettingsStoreTest {
 
     @Test
     fun `общее смещение гида по умолчанию нулевое`() = runTest {
-        // Молча сдвигать сетку нельзя: смещение по поясу ставит приложение один раз при старте.
+        // Авто-сдвиг по поясу удалён: без ручного выбора сетка не сдвигается.
         assertThat(store.globalEpgShift.first()).isEqualTo(0)
-    }
-
-    @Test
-    fun `авто-смещение по поясу ставится один раз и не затирает ручной выбор`() = runTest {
-        store.applyAutoEpgShiftOnce(hours = -3)
-        assertThat(store.globalEpgShift.first()).isEqualTo(-3)
-
-        // Второй запуск не должен ничего менять или сдвигать снова.
-        store.applyAutoEpgShiftOnce(hours = -5)
-        assertThat(store.globalEpgShift.first()).isEqualTo(-3)
-
-        // Ручной выбор важнее авто-подстановки.
-        store.setGlobalEpgShift(2)
-        store.applyAutoEpgShiftOnce(hours = -3)
-        assertThat(store.globalEpgShift.first()).isEqualTo(2)
     }
 
     @Test

@@ -10,11 +10,13 @@ import java.time.Instant
  * TDD-спецификация построения архивного URL.
  *
  * Семантика режимов:
- * - `default` — параметры `utc`/`utcend` в query;
+ * - `default` — параметры `utc`/`utcend`/`lutc` в query; `lutc` нужен iedem;
  * - `append` — время начала и конца сегментами пути;
  * - `shift` — `timeshift` в минутах от текущего момента;
  * - `flussonic`/`flussonic-hls` — формат Flussonic `index-<начало>-<длительность>.m3u8`;
  * - `catchup-source` — шаблон провайдера с подстановкой `{utc}`, `{utcend}`, `{start}`, `{end}`, `{duration}`.
+ *
+ * Во всех режимах query живого адреса сохраняется: токен в нём не теряется при сборке архива.
  */
 class ArchiveUrlBuilderTest {
 
@@ -69,15 +71,18 @@ class ArchiveUrlBuilderTest {
     private fun reason(result: ArchiveUrlResult) = (result as ArchiveUrlResult.Unavailable).reason
 
     @Test
-    fun `default добавляет utc и utcend в query`() {
-        assertThat(url(request())).isEqualTo("$streamUrl?utc=$startEpoch&utcend=$endEpoch")
+    fun `default добавляет utc, utcend и lutc в query`() {
+        assertThat(url(request()))
+            .isEqualTo("$streamUrl?utc=$startEpoch&utcend=$endEpoch&lutc=${now.epochSecond}")
     }
 
     @Test
     fun `default к url с query добавляет параметры через амперсанд`() {
         val request = request().copy(streamUrl = "$streamUrl?token=abc")
 
-        assertThat(url(request)).isEqualTo("$streamUrl?token=abc&utc=$startEpoch&utcend=$endEpoch")
+        assertThat(url(request)).isEqualTo(
+            "$streamUrl?token=abc&utc=$startEpoch&utcend=$endEpoch&lutc=${now.epochSecond}",
+        )
     }
 
     @Test
@@ -94,10 +99,27 @@ class ArchiveUrlBuilderTest {
     }
 
     @Test
+    fun `append сохраняет query живого адреса`() {
+        val request = request(mode = CatchupMode.APPEND)
+            .copy(streamUrl = "$streamUrl?token=abc")
+
+        assertThat(url(request))
+            .isEqualTo("$streamUrl/$startEpoch/$endEpoch?token=abc")
+    }
+
+    @Test
     fun `shift добавляет timeshift в минутах от текущего момента`() {
         // Сейчас 20:00, передача началась в 12:00 → 480 минут назад.
         assertThat(url(request(mode = CatchupMode.SHIFT)))
             .isEqualTo("$streamUrl?timeshift=480")
+    }
+
+    @Test
+    fun `shift сохраняет query живого адреса`() {
+        val request = request(mode = CatchupMode.SHIFT)
+            .copy(streamUrl = "$streamUrl?token=abc")
+
+        assertThat(url(request)).isEqualTo("$streamUrl?token=abc&timeshift=480")
     }
 
     @Test
@@ -124,6 +146,15 @@ class ArchiveUrlBuilderTest {
     }
 
     @Test
+    fun `flussonic сохраняет query живого адреса`() {
+        val request = request(mode = CatchupMode.FLUSSONIC)
+            .copy(streamUrl = "$streamUrl?token=abc")
+
+        assertThat(url(request))
+            .isEqualTo("http://example.com/live/index-$startEpoch-3600.m3u8?token=abc")
+    }
+
+    @Test
     fun `шаблон catchup-source подставляет время и длительность`() {
         val request = request(
             source = "http://example.com/arch?start={utc}&end={utcend}&len={duration}",
@@ -131,6 +162,15 @@ class ArchiveUrlBuilderTest {
 
         assertThat(url(request))
             .isEqualTo("http://example.com/arch?start=$startEpoch&end=$endEpoch&len=3600")
+    }
+
+    @Test
+    fun `шаблон catchup-source сохраняет query живого адреса`() {
+        val request = request(source = "http://example.com/arch?start={utc}")
+            .copy(streamUrl = "$streamUrl?token=abc")
+
+        assertThat(url(request))
+            .isEqualTo("http://example.com/arch?start=$startEpoch&token=abc")
     }
 
     @Test

@@ -4,6 +4,7 @@ import com.google.common.truth.Truth.assertThat
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.time.Instant
+import java.time.ZoneId
 import java.util.zip.GZIPOutputStream
 
 /**
@@ -14,7 +15,7 @@ import java.util.zip.GZIPOutputStream
  */
 class XmltvParserTest {
 
-    private val parser = XmltvParser()
+    private val parser = XmltvParser(zoneId = ZoneId.of("Europe/Moscow"))
 
     private val xml = """
         <?xml version="1.0" encoding="UTF-8"?>
@@ -66,7 +67,7 @@ class XmltvParserTest {
     }
 
     @Test
-    fun `время без смещения считается UTC`() {
+    fun `время без смещения толкуется в поясе устройства`() {
         val epg = parseOk(
             """
             <tv>
@@ -78,7 +79,7 @@ class XmltvParserTest {
             """.trimIndent(),
         )
 
-        assertThat(epg.programmes.single().start).isEqualTo(Instant.parse("2026-11-02T12:00:00Z"))
+        assertThat(epg.programmes.single().start).isEqualTo(Instant.parse("2026-11-02T09:00:00Z"))
     }
 
     @Test
@@ -94,7 +95,7 @@ class XmltvParserTest {
             """.trimIndent(),
         )
 
-        assertThat(epg.programmes.single().start).isEqualTo(Instant.parse("2026-11-02T12:00:00Z"))
+        assertThat(epg.programmes.single().start).isEqualTo(Instant.parse("2026-11-02T09:00:00Z"))
     }
 
     @Test

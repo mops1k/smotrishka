@@ -3,6 +3,8 @@ package com.mops1k.smotrishka.tv.core.data
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.google.common.truth.Truth.assertThat
@@ -12,13 +14,20 @@ import com.mops1k.smotrishka.tv.core.model.PlaylistSource
 import com.mops1k.smotrishka.tv.core.model.Programme
 import com.mops1k.smotrishka.tv.core.playlist.M3uParseResult
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import okio.Buffer
 import org.junit.After
 import org.junit.Before
@@ -33,6 +42,8 @@ import java.io.File
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneOffset
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPOutputStream
 
 /**
@@ -57,7 +68,9 @@ class CatalogUpdaterTest {
     private lateinit var guideRepository: EpgGuideRepository
     private lateinit var guideState: EpgGuideStateStore
     private lateinit var settingsStore: PlayerSettingsStore
+    private lateinit var dataStore: DataStore<Preferences>
     private lateinit var importTracker: EpgImportTracker
+    private lateinit var timeMigration: EpgTimeMigration
     private lateinit var scope: CoroutineScope
 
     private val clock = Clock.fixed(Instant.parse("2026-11-02T12:30:00Z"), ZoneOffset.UTC)
@@ -114,12 +127,17 @@ class CatalogUpdaterTest {
         epgStore = EpgStore(database)
         guideRepository = EpgGuideRepository(database, clock)
         scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-        val dataStore: DataStore<Preferences> = PreferenceDataStoreFactory.create(scope = scope) {
+        dataStore = PreferenceDataStoreFactory.create(scope = scope) {
             File(tempFolder.root, "settings.preferences_pb")
         }
         guideState = EpgGuideStateStore(dataStore)
         importTracker = EpgImportTracker(database.epgImportDao())
         settingsStore = PlayerSettingsStore(dataStore)
+        timeMigration = EpgTimeMigration(
+            settings = settingsStore,
+            epgStore = epgStore,
+            guideState = guideState,
+        )
         val httpText = HttpTextClient(OkHttpClient())
         updater = CatalogUpdater(
             catalogStore = catalogStore,
@@ -143,6 +161,7 @@ class CatalogUpdaterTest {
             ),
             guideState = guideState,
             importTracker = importTracker,
+            epgTimeMigration = timeMigration,
         )
     }
 
@@ -473,6 +492,78 @@ class CatalogUpdaterTest {
     }
 
     @Test
+    fun `onboarding не заменяет каталог, пока идёт фоновый syncNow`(): Unit = runBlocking {
+        val base = server.url("/").toString().trimEnd('/')
+        val backgroundEntered = CountDownLatch(1)
+        val releaseBackground = CountDownLatch(1)
+        val onboardingRequested = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                when (request.path) {
+                    "/slow.m3u" -> {
+                        backgroundEntered.countDown()
+                        releaseBackground.await(5, TimeUnit.SECONDS)
+                        MockResponse().setBody(playlistBody(base = base))
+                    }
+
+                    "/onboarding.m3u" -> {
+                        onboardingRequested.countDown()
+                        MockResponse().setBody(
+                            "#EXTM3U\n#EXTINF:-1,Новый канал\n$base/new.m3u8\n",
+                        )
+                    }
+
+                    else -> MockResponse().setResponseCode(404)
+                }
+        }
+        val background = launch(Dispatchers.IO) {
+            updater.update(source = PlaylistSource.M3uUrl(url = "$base/slow.m3u"))
+        }
+        assertThat(backgroundEntered.await(5, TimeUnit.SECONDS)).isTrue()
+
+        val onboarding = async(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+            updater.updateCatalogOnly(source = PlaylistSource.M3uUrl(url = "$base/onboarding.m3u"))
+        }
+        assertThat(onboardingRequested.await(300, TimeUnit.MILLISECONDS)).isFalse()
+
+        releaseBackground.countDown()
+        background.join()
+        val result = onboarding.await()
+        assertThat(result).isInstanceOf(CatalogUpdateResult.Success::class.java)
+        assertThat(catalogStore.playlist().channels.map { it.name }).containsExactly("Новый канал")
+    }
+
+    @Test
+    fun `ручное обновление очищает EPG под общей синхронизацией`() = runTest {
+        timeMigration.migrateIfNeeded()
+        val now = clock.instant()
+        epgStore.replace(
+            Epg(
+                channels = listOf(EpgChannel(id = "one", displayName = "Первый")),
+                programmes = listOf(
+                    Programme(
+                        channelId = "one",
+                        title = "Старая передача",
+                        start = now.plusSeconds(600),
+                        end = now.plusSeconds(1200),
+                    ),
+                ),
+            ),
+        )
+        server.enqueue(MockResponse().setResponseCode(500))
+
+        val result = updater.update(
+            source = PlaylistSource.M3uUrl(url = "${server.url("/")}list.m3u"),
+            clearEpg = true,
+        )
+
+        assertThat(result).isInstanceOf(UpdateResult.Failure::class.java)
+        assertThat(
+            epgStore.coveredChannels(now.minusSeconds(7200), now.plusSeconds(7200)),
+        ).isEqualTo(0)
+    }
+
+    @Test
     fun `ошибка каталога даёт Failure и не портит прежний каталог`() = runTest {
         val base = server.url("/").toString().trimEnd('/')
         server.enqueue(MockResponse().setBody(playlistBody(base = base)))
@@ -493,9 +584,11 @@ class CatalogUpdaterTest {
     }
 
     @Test
-    fun `обновление гида не стирает прежнюю программу`() = runTest {
-        // Программа прошлого обновления: пока новый гид пишется пачками, она должна оставаться —
-        // иначе у играющего канала в OSD пропадает передача (видно было на устройстве).
+    fun `обновление провайдерского гида убирает устаревшую передачу в окне`() = runTest {
+        // Миграция времени уже выполнена: проверяем обычное обновление, не одноразовый сброс.
+        timeMigration.migrateIfNeeded()
+        // Программа прошлого обновления вне нового гида: после успешного импорта устаревшая
+        // передача должна исчезнуть, а не остаться рядом с новой.
         epgStore.replace(
             Epg(
                 channels = listOf(EpgChannel(id = "one", displayName = "Первый")),
@@ -519,7 +612,44 @@ class CatalogUpdaterTest {
         val from = clock.instant().minusSeconds(6 * 3600)
         val to = clock.instant().plusSeconds(6 * 3600)
         val titles = epgStore.programmes(channelId = "one", from = from, to = to).map { it.title }
-        assertThat(titles).contains("Прошлая передача")
-        assertThat(titles).contains("Новости")
+        assertThat(titles).containsExactly("Новости")
+    }
+
+    @Test
+    fun `миграция времени сбрасывает старый гид и заставляет перечитать его`() = runTest {
+        val base = server.url("/").toString().trimEnd('/')
+        val epgUrl = "$base/provider.xml.gz"
+        // Старый гид и свежая отметка загрузки: без миграции провайдер был бы пропущен.
+        epgStore.replace(
+            Epg(
+                channels = listOf(EpgChannel(id = "one", displayName = "Первый")),
+                programmes = listOf(
+                    Programme(
+                        channelId = "one",
+                        title = "Старое название",
+                        start = clock.instant().minusSeconds(3600),
+                        end = clock.instant().plusSeconds(5 * 3600),
+                    ),
+                ),
+            ),
+        )
+        guideState.markFetched("provider:$epgUrl", clock.instant())
+        settingsStore.setGlobalEpgShift(-3)
+        dataStore.edit { it[booleanPreferencesKey("epg_shift_auto_applied")] = true }
+        server.enqueue(MockResponse().setBody(playlistBody(base = base, epgUrl = epgUrl)))
+        server.enqueue(MockResponse().setBody(gzip(providerXmltv)))
+
+        val result = updater.update(source = PlaylistSource.M3uUrl(url = "$base/list.m3u"))
+
+        assertThat(result).isInstanceOf(UpdateResult.Success::class.java)
+        // Плейлист и гид: отметка свежести не должна скрыть переимпорт после миграции.
+        assertThat(server.requestCount).isEqualTo(2)
+        assertThat(settingsStore.globalEpgShift.first()).isEqualTo(0)
+        val titles = epgStore.programmes(
+            channelId = "one",
+            from = clock.instant().minusSeconds(86_400),
+            to = clock.instant().plusSeconds(86_400),
+        ).map { it.title }
+        assertThat(titles).containsExactly("Новости")
     }
 }

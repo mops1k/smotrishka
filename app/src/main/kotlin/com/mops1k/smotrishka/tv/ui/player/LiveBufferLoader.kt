@@ -1,6 +1,8 @@
 package com.mops1k.smotrishka.tv.ui.player
 
 import android.util.Log
+import com.mops1k.smotrishka.tv.core.data.RedactedUrl
+import com.mops1k.smotrishka.tv.core.model.StreamHeaders
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -8,7 +10,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
-import okhttp3.Request
 import java.io.File
 
 /**
@@ -21,13 +22,15 @@ import java.io.File
  * @param client общий HTTP-клиент;
  * @param cacheDir каталог для сегментов;
  * @param waitLimitMs сколько ждать готовый сегмент, прежде чем пометить разрыв;
- * @param pollDelayMs пауза между опросами плейлиста, когда новых сегментов нет.
+ * @param pollDelayMs пауза между опросами плейлиста, когда новых сегментов нет;
+ * @param headers заголовки канала для плейлиста и сегментов.
  */
 class LiveBufferLoader(
     private val client: OkHttpClient,
     private val cacheDir: File,
     private val waitLimitMs: Long = WAIT_LIMIT_MS,
     private val pollDelayMs: Long = POLL_DELAY_MS,
+    private val headers: StreamHeaders? = null,
 ) {
 
     /**
@@ -47,6 +50,8 @@ class LiveBufferLoader(
         onConnectivity: (Boolean) -> Unit = {},
         onHopeless: () -> Unit = {},
     ) = withContext(Dispatchers.IO) {
+        // Сегменты прошлой сессии не нужны: новый локальный сервер их не знает.
+        SegmentCache.clear(cacheDir)
         val written = mutableSetOf<Long>()
         var successes = 0
         var givenUp = 0
@@ -158,13 +163,19 @@ class LiveBufferLoader(
         while (System.currentTimeMillis() < deadline) {
             attempt++
             val bytes = runCatching { fetchBytes(url) }
-                .onFailure { Log.w(TAG, "segment error ${it::class.simpleName}: ${it.message} url=…${url.takeLast(48)}") }
+                .onFailure {
+                    Log.w(
+                        TAG,
+                        "segment error ${it::class.simpleName}: ${RedactedUrl.text(it.message)} " +
+                            "url=${RedactedUrl.of(url)}",
+                    )
+                }
                 .getOrNull()
             if (bytes != null && bytes.size >= MIN_SEGMENT_BYTES) return bytes
             Log.w(TAG, "segment not ready attempt=$attempt size=${bytes?.size ?: 0} next=${SegmentRetry.delayBefore(attempt)}ms")
             delay(SegmentRetry.delayBefore(attempt))
         }
-        Log.w(TAG, "segment deadline: попыток=$attempt за ${waitLimitMs}мс url=…${url.takeLast(48)}")
+        Log.w(TAG, "segment deadline: попыток=$attempt за ${waitLimitMs}мс url=${RedactedUrl.of(url)}")
         return null
     }
 
@@ -189,22 +200,26 @@ class LiveBufferLoader(
      * @return текст плейлиста либо `null`, если получить его не удалось.
      */
     private fun fetchText(url: String): String? = runCatching {
-        client.newCall(Request.Builder().url(url).build()).execute().use { response ->
+        client.newCall(PlayerHttp.request(url, headers).build()).execute().use { response ->
             if (!response.isSuccessful) null else response.body?.string().orEmpty()
         }
     }.onFailure {
-        Log.w(TAG, "playlist fetch failed: ${it.message}")
+        Log.w(TAG, "playlist fetch failed: ${it::class.simpleName}: ${RedactedUrl.text(it.message)}")
     }.getOrNull()
 
     private fun fetchBytes(url: String): ByteArray =
-        client.newCall(Request.Builder().url(url).build()).execute().use { response ->
+        client.newCall(PlayerHttp.request(url, headers).build()).execute().use { response ->
             if (!response.isSuccessful) {
-                Log.w(TAG, "segment http ${response.code} len=${response.body?.contentLength()} url=…${url.takeLast(48)}")
+                Log.w(
+                    TAG,
+                    "segment http ${response.code} len=${response.body?.contentLength()} " +
+                        "url=${RedactedUrl.of(url)}",
+                )
             }
             check(response.isSuccessful) { "HTTP ${response.code}" }
             val bytes = response.body?.bytes() ?: ByteArray(0)
             if (bytes.size < MIN_SEGMENT_BYTES) {
-                Log.w(TAG, "segment short ${bytes.size}B url=…${url.takeLast(48)}")
+                Log.w(TAG, "segment short ${bytes.size}B url=${RedactedUrl.of(url)}")
             }
             bytes
         }

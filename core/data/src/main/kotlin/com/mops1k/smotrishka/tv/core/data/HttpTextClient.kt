@@ -12,13 +12,16 @@ import java.io.IOException
  *
  * Тело декодируется [M3uTextDecoder]: провайдеры отдают и UTF-8, и cp1251.
  * Любая сетевая проблема возвращается значением [HttpTextResult], а не исключением.
+ * Слишком большое тело не читается целиком и даёт [HttpTextResult.TooLarge].
  *
  * @param client HTTP-клиент OkHttp;
- * @param decoder определение кодировки тела.
+ * @param decoder определение кодировки тела;
+ * @param maxResponseBytes максимальный размер тела ответа в байтах.
  */
 class HttpTextClient(
     private val client: OkHttpClient,
     private val decoder: M3uTextDecoder = M3uTextDecoder(),
+    private val maxResponseBytes: Long = DEFAULT_MAX_RESPONSE_BYTES,
 ) {
 
     /**
@@ -47,7 +50,13 @@ class HttpTextClient(
                         return@use HttpTextResult.HttpError(response.code)
                     }
 
-                    val bytes = response.body.bytes()
+                    val body = response.body
+                    if (body.contentLength() > maxResponseBytes) {
+                        return@use HttpTextResult.TooLarge(maxResponseBytes)
+                    }
+                    val bytes = body.byteStream().use { stream ->
+                        readLimitedBytes(stream, maxResponseBytes)
+                    } ?: return@use HttpTextResult.TooLarge(maxResponseBytes)
                     if (bytes.isEmpty()) {
                         HttpTextResult.EmptyBody
                     } else {
@@ -62,5 +71,8 @@ class HttpTextClient(
     private companion object {
         const val USER_AGENT = "User-Agent"
         const val DEFAULT_USER_AGENT = "SmotrishkaTV/0.1 (Android)"
+
+        /** Плейлист в несколько тысяч каналов обычно заметно меньше этого предела. */
+        const val DEFAULT_MAX_RESPONSE_BYTES = 16L * 1024L * 1024L
     }
 }

@@ -6,4 +6,4 @@ package com.mops1k.smotrishka.tv.core.data
  * Одно место для `@Database(version = ...)` и проверки полноты миграций: тест падает, если
  * версия поднята, а миграция не добавлена (ошибка 10.11.2026 — приложение падало при старте).
  */
-internal const val DB_VERSION: Int = 7
+internal const val DB_VERSION: Int = 9

@@ -124,10 +124,12 @@ import androidx.media3.ui.PlayerView
 import com.mops1k.smotrishka.tv.SessionLog
 import com.mops1k.smotrishka.tv.core.data.AspectMode
 import com.mops1k.smotrishka.tv.core.data.AudioLanguage
+import com.mops1k.smotrishka.tv.core.data.RedactedUrl
 import com.mops1k.smotrishka.tv.core.data.VideoQuality
 import com.mops1k.smotrishka.tv.ui.common.OverlaySurface
 import com.mops1k.smotrishka.tv.ui.common.WithoutFontScale
 import com.mops1k.smotrishka.tv.core.model.ChannelId
+import com.mops1k.smotrishka.tv.core.model.StreamHeaders
 import com.mops1k.smotrishka.tv.ui.home.ProgrammeProgress
 import com.mops1k.smotrishka.tv.ui.home.ProgrammeRowUi
 import com.mops1k.smotrishka.tv.ui.home.ProgrammeStatus
@@ -143,6 +145,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import java.time.Instant
@@ -153,6 +156,7 @@ import kotlin.time.Duration.Companion.seconds
 import com.mops1k.smotrishka.tv.R
 import androidx.compose.ui.focus.onFocusChanged
 import com.mops1k.smotrishka.tv.core.designsystem.theme.TvColors
+import com.mops1k.smotrishka.tv.core.data.runCatchingCancellable
 
 /**
  * Полноэкранный плеер канала.
@@ -319,6 +323,12 @@ private fun PlayerContent(
     // Нажата ли клавиша «назад» прямо сейчас: по этому таймер понимает, что её держат.
     var backKeyDown by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var lifecycleActive by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
+    val retry = remember(channel.channelId, channel.streamUrl) { PlayerRetryController(scope) }
+    DisposableEffect(retry) { onDispose { retry.cancel() } }
     val controls = rememberPlayerControls(hideSeconds = osdHideSeconds)
     val controlsState by controls.state.collectAsStateWithLifecycle()
 
@@ -385,31 +395,25 @@ private fun PlayerContent(
     var streamUrl by remember(channel.streamUrl) { mutableStateOf<String?>(null) }
     var bufferedSeconds by remember(channel.streamUrl) { mutableStateOf(0L) }
     var liveReady by remember(channel.streamUrl) { mutableStateOf(false) }
-    // Архивная передача играется из локального файла: провайдер отдаёт её кусками,
-    // поэтому сначала скачиваем передачу целиком (с прогрессом), затем отдаём плееру.
-    var archiveUri by remember(channel.streamUrl) { mutableStateOf<String?>(null) }
-    var archiveProgressSeconds by remember(channel.streamUrl) { mutableStateOf(0L) }
-    var archiveError by remember(channel.streamUrl) { mutableStateOf<String?>(null) }
-    // Позиция воспроизведения доступна загрузчику архива, чтобы не убегать вперёд.
-    var playbackPositionMs by remember { mutableStateOf(0L) }
-    var archiveStarted by remember { mutableStateOf(false) }
-    // Позиция и поколение перезапуска: плеер доходит до конца скачанного и продолжает дальше.
-    var archiveRestartPosition by remember(channel.streamUrl) { mutableStateOf(0L) }
-    var archiveGeneration by remember(channel.streamUrl) { mutableStateOf(0) }
-    // Сколько секунд передачи уже проиграно: следующее окно запрашиваем с этого места.
-    var archiveWindowOffset by remember(channel.streamUrl) { mutableStateOf(0L) }
+    // Архивная передача: адрес окна и позиция внутри него считаются в контроллере.
+    // Он не зависит от OSD и не даёт плееру дважды готовиться на один и тот же переход.
+    val archiveController = remember(
+        channel.channelId,
+        channel.streamUrl,
+        channel.archive,
+        channel.programmeStart,
+    ) {
+        PlayerArchiveController(
+            archive = channel.archive,
+            streamUrl = channel.streamUrl,
+            programmeStart = channel.programmeStart,
+            programmeEnd = channel.programmeEnd,
+        )
+    }
+    val archiveState by archiveController.state.collectAsStateWithLifecycle()
+    val playbackUrl = if (channel.isArchive) archiveState.url else streamUrl
     // Позиция, которую пользователь тянет по полосе: показываем её сразу, применяем на отпускании.
     var seekPreviewFraction by remember { mutableStateOf<Float?>(null) }
-    // Сколько миллисекунд перемотать внутри нового окна, чтобы попасть ровно в выбранный момент.
-    var archiveSeekInsideMs by remember { mutableStateOf(0L) }
-    val archiveDurationSeconds = channel.programmeStart?.let { start ->
-        ((channel.programmeEnd?.epochSecond ?: 0L) - start.epochSecond).coerceAtLeast(0L)
-    } ?: 0L
-    val archivePercent = if (archiveDurationSeconds > 0L) {
-        (archiveProgressSeconds * 100 / archiveDurationSeconds).toInt().coerceIn(0, 100)
-    } else {
-        0
-    }
     var firstFrame by remember(channel.streamUrl) { mutableStateOf(false) }
     // Поверхность перепривязывается, когда поток дошёл до READY: без этого на части устройств
     // кадр не показывается, пока пользователь не тронет экран (загрузка висит, звук идёт).
@@ -452,28 +456,10 @@ private fun PlayerContent(
         }
     }
 
-    // Архив играем напрямую с провайдера, как ott-play: он отдаёт окно ~минуту с нужного
-    // момента. Локальный сервер и подготовка не нужны — старт мгновенный.
-    LaunchedEffect(channel.channelId, channel.programmeStart, channel.isArchive, archiveWindowOffset) {
-        if (!channel.isArchive) return@LaunchedEffect
-        val start = channel.programmeStart
-        if (start == null) {
-            archiveError = "Не удалось определить передачу"
-            return@LaunchedEffect
-        }
-        archiveError = null
-        val base = channel.streamUrl.substringBefore('?')
-        val utc = start.epochSecond + archiveWindowOffset
-        val nowSeconds = System.currentTimeMillis() / 1000
-        streamUrl = "$base?utc=$utc&lutc=$nowSeconds"
-        liveReady = true
-        android.util.Log.d(
-            "SmotrishkaArchive",
-            "direct window utc=$utc offset=$archiveWindowOffset url=$streamUrl",
-        )
-    }
-
-    LaunchedEffect(channel.streamUrl, direct, useBuffer) {
+    LaunchedEffect(channel.streamUrl, channel.headers, direct, useBuffer, lifecycleActive) {
+        // В фоне поток не качаем и локальный сервер не держим: возврат запускает его заново.
+        if (!lifecycleActive) return@LaunchedEffect
+        val loaderContext = coroutineContext
         // Архив наполняет тот же локальный сервер своими сегментами: живой загрузчик здесь
         // не должен подменять адрес потоком провайдера, иначе экран висит на «Готовим архив».
         if (channel.isArchive) return@LaunchedEffect
@@ -481,6 +467,8 @@ private fun PlayerContent(
         bufferedSeconds = 0L
         if (!useBuffer) {
             // Прямой поток провайдера: самый простой путь, на здоровых каналах без нареканий.
+            server?.stop()
+            server = null
             streamUrl = channel.streamUrl
             liveReady = true
             return@LaunchedEffect
@@ -488,33 +476,48 @@ private fun PlayerContent(
         streamUrl = null
         // Свой HLS: плеер получает плейлист с сегментами и пометками разрывов, поэтому
         // не спотыкается ни на конце файла, ни на скачке меток времени.
+        server?.stop()
+        server = null
         val hls = LocalHlsServer().apply { directory = context.cacheDir }
         server = hls
         streamUrl = hls.start()
-        android.util.Log.d("SmotrishkaBuffer", "hls server url=$streamUrl")
-        val loader = LiveBufferLoader(client = PlayerHttp.client, cacheDir = context.cacheDir)
+        android.util.Log.d("SmotrishkaBuffer", "hls server url=${RedactedUrl.of(streamUrl)}")
+        val loader = LiveBufferLoader(
+            client = PlayerHttp.client,
+            cacheDir = context.cacheDir,
+            headers = channel.headers,
+        )
         // Второй рубеж: даже неожиданная ошибка загрузчика не должна ронять экран
         // (непойманное исключение в корутине LaunchedEffect закрывает приложение).
-        runCatching {
-            loader.load(
-                streamUrl = channel.streamUrl,
-                onSegment = { file, discontinuity ->
-                    hls.add(file, discontinuity)
-                    bufferedSeconds += SEGMENT_SECONDS
-                    android.util.Log.d("SmotrishkaBuffer", "screen got segment, buffered=$bufferedSeconds liveReady=$liveReady")
-                    if (!liveReady && bufferedSeconds >= START_BUFFER_SECONDS) liveReady = true
-                },
-                onGap = onMarkUnstable,
-                isActive = { true },
-                onConnectivity = { available -> streamProblem = !available },
-                onHopeless = {
-                    // Прокси не отдал ни одного сегмента: переключаем канал на прямой поток.
-                    bufferFailed = true
-                    autoBuffer = false
-                },
-            )
-        }.onFailure {
-            android.util.Log.e("SmotrishkaBuffer", "buffer loader stopped", it)
+        try {
+            runCatchingCancellable {
+                loader.load(
+                    streamUrl = channel.streamUrl,
+                    onSegment = { file, discontinuity ->
+                        hls.add(file, discontinuity)
+                        bufferedSeconds += SEGMENT_SECONDS
+                        android.util.Log.d("SmotrishkaBuffer", "screen got segment, buffered=$bufferedSeconds liveReady=$liveReady")
+                        if (!liveReady && bufferedSeconds >= START_BUFFER_SECONDS) liveReady = true
+                    },
+                    onGap = onMarkUnstable,
+                    isActive = { loaderContext.isActive && lifecycleActive },
+                    onConnectivity = { available -> streamProblem = !available },
+                    onHopeless = {
+                        // Прокси не отдал ни одного сегмента: переключаем канал на прямой поток.
+                        bufferFailed = true
+                        autoBuffer = false
+                    },
+                )
+            }.onFailure {
+                android.util.Log.e(
+                    "SmotrishkaBuffer",
+                    "buffer loader stopped: ${it::class.simpleName}: ${RedactedUrl.text(it.message)}",
+                )
+            }
+        } finally {
+            // Отмена эффекта (фон, смена канала, отказ прокси) не должна оставлять сокет и файлы.
+            hls.stop()
+            if (server === hls) server = null
         }
     }
 
@@ -536,33 +539,60 @@ private fun PlayerContent(
         }
     }
 
-    // archiveProgressSeconds в ключах: плеер архива должен создаться заново, когда появятся сегменты.
-    val player = remember(channel.streamUrl, liveReady, streamUrl, buffer, quality, archiveUri, archiveProgressSeconds >= ARCHIVE_MIN_SEGMENT_SECONDS, archiveGeneration, playerGeneration) {
-        // Архив играем из файла и без live-конфигурации: у файла есть конец.
+    val player = remember(
+        channel.streamUrl,
+        channel.headers,
+        liveReady,
+        playbackUrl,
+        archiveState.seekInsideWindowMs,
+        buffer,
+        quality,
+        playerGeneration,
+    ) {
+        // Архив играем напрямую и без live-конфигурации: у окна провайдера есть конец.
         if (channel.isArchive) {
-            val archiveUrl = streamUrl ?: return@remember null
+            val archiveUrl = playbackUrl ?: return@remember null
             playerCreatedAt = System.currentTimeMillis()
-            return@remember runCatching {
+            return@remember runCatchingCancellable {
                 buildPlayer(
                     context = context,
                     url = archiveUrl,
                     buffer = buffer,
                     quality = quality,
                     live = false,
-                    startPositionMs = archiveRestartPosition,
+                    startPositionMs = archiveState.seekInsideWindowMs,
+                    headers = channel.headers,
                 )
             }.onFailure { error ->
-                android.util.Log.e("SmotrishkaPlayer", "не удалось создать плеер архива", error)
+                android.util.Log.e(
+                    "SmotrishkaPlayer",
+                    "не удалось создать плеер архива: ${error::class.simpleName}: " +
+                        RedactedUrl.text(error.message),
+                )
             }.getOrNull().also { playerRef = it }
         }
-        val url = streamUrl
-        android.util.Log.d("SmotrishkaBuffer", "remember player: liveReady=$liveReady url=$url useBuffer=$useBuffer")
+        val url = playbackUrl
+        android.util.Log.d(
+            "SmotrishkaBuffer",
+            "remember player: liveReady=$liveReady url=${RedactedUrl.of(url)} useBuffer=$useBuffer",
+        )
         if (!liveReady || url == null) return@remember null
         playerCreatedAt = System.currentTimeMillis()
-        android.util.Log.d("SmotrishkaBuffer", "creating player for $url")
-        runCatching { buildPlayer(context = context, url = url, buffer = buffer, quality = quality) }
+        android.util.Log.d("SmotrishkaBuffer", "creating player for ${RedactedUrl.of(url)}")
+        runCatchingCancellable {
+            buildPlayer(
+                context = context,
+                url = url,
+                buffer = buffer,
+                quality = quality,
+                headers = channel.headers,
+            )
+        }
             .onFailure { error ->
-                android.util.Log.e("SmotrishkaPlayer", "не удалось создать плеер", error)
+                android.util.Log.e(
+                    "SmotrishkaPlayer",
+                    "не удалось создать плеер: ${error::class.simpleName}: ${RedactedUrl.text(error.message)}",
+                )
             }
             .getOrNull()
             .also { playerRef = it }
@@ -588,16 +618,6 @@ private fun PlayerContent(
             val bufferMs = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L)
             // Единственный честный запас — сколько уже готово впереди позиции воспроизведения;
             // «всего скачано» с позицией HLS-окна не сравнимо и давало растущую цифру.
-            if (channel.isArchive && player.playbackState == Player.STATE_ENDED) {
-                // Окно провайдера доиграло — берём следующее с того же места передачи.
-                archiveWindowOffset += (player.duration.coerceAtLeast(30_000L) / 1000L)
-                archiveGeneration++
-                android.util.Log.d(
-                    "SmotrishkaArchive",
-                    "window ended, next offset=${archiveWindowOffset}s gen=$archiveGeneration",
-                )
-            }
-            playbackPositionMs = player.currentPosition
             android.util.Log.d(
                 "SmotrishkaArchive",
                 "tick pos=${player.currentPosition} dur=${player.duration} state=${player.playbackState} buffered=${player.bufferedPosition} ready=$liveReady",
@@ -629,8 +649,61 @@ private fun PlayerContent(
         }
     }
 
+    // Свёрнутое приложение не должно продолжать звук и качать поток: уход в фон останавливает
+    // плеер, загрузчик и отложенные попытки; возврат запускает плеер заново.
+    val activePlayer by rememberUpdatedState(player)
+    DisposableEffect(lifecycleOwner, retry) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    lifecycleActive = false
+                    retry.cancel()
+                    retryDeadlineMillis = null
+                    retryDelayMillis = 0L
+                    activePlayer?.let { active ->
+                        active.pause()
+                        active.stop()
+                    }
+                }
+
+                Lifecycle.Event.ON_START -> {
+                    lifecycleActive = true
+                    activePlayer?.let { active ->
+                        if (active.playbackState == Player.STATE_IDLE) {
+                            active.prepare()
+                            active.play()
+                        }
+                    }
+                }
+
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Плеер вообще не создался: пробуем снова с той же растущей паузой, без сообщений.
+    LaunchedEffect(playbackUrl, liveReady, player, playerGeneration, lifecycleActive, retry) {
+        if (!lifecycleActive) return@LaunchedEffect
+        if (playbackUrl == null || player != null) return@LaunchedEffect
+        if (!liveReady && !channel.isArchive) return@LaunchedEffect
+        val attempt = recoveryAttempts + 1
+        recoveryAttempts = attempt
+        val pausedFor = PlayerRecovery.delayBefore(attempt, recoveryDelaySeconds.seconds)
+        android.util.Log.w("SmotrishkaPlayer", "плеер не создан, попытка $attempt через $pausedFor")
+        retryDelayMillis = pausedFor.inWholeMilliseconds
+        retryDeadlineMillis = System.currentTimeMillis() + pausedFor.inWholeMilliseconds
+        retry.schedule(pausedFor.inWholeMilliseconds) {
+            // Пока ждали, плеер мог создаться сам: лишнее поколение не нужно.
+            if (activePlayer != null) return@schedule
+            retryDeadlineMillis = null
+            playerGeneration++
+        }
+    }
+
     // Архив не отдаётся: показываем причину и выход в эфир, а не «Готовим архив» заново.
-    if (channel.isArchive && archiveError != null) {
+    if (channel.isArchive && archiveState.error != null) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -640,7 +713,7 @@ private fun PlayerContent(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Text(
-                text = archiveError!!,
+                text = archiveState.error!!,
                 color = Color.White,
                 style = MaterialTheme.typography.bodyLarge,
             )
@@ -659,8 +732,8 @@ private fun PlayerContent(
         ) {
             Text(
                 text = when {
-                    archiveError != null -> archiveError!!
-                    channel.isArchive -> "Готовим архив… $archivePercent %"
+                    channel.isArchive && archiveState.error != null -> archiveState.error!!
+                    channel.isArchive -> "Готовим архив…"
                     direct -> "Загрузка…"
                     else -> "Готовим буфер… $bufferedSeconds с"
                 },
@@ -671,51 +744,6 @@ private fun PlayerContent(
         return
     }
 
-    // Свёрнутое приложение не должно продолжать звук и качать поток: уход в фон останавливает,
-    // возврат запускает заново с прямого эфира (замечание Александра 09.11.2026).
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner, player) {
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_STOP -> {
-                    player.pause()
-                    player.stop()
-                }
-
-                Lifecycle.Event.ON_START -> {
-                    if (player.playbackState == androidx.media3.common.Player.STATE_IDLE) {
-                        player.prepare()
-                        player.play()
-                    }
-                }
-
-                else -> Unit
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    // Перемотка архива: тот же плеер получает окно с нового момента — без пересоздания,
-    // иначе картинка отваливается, а звук продолжается от старого источника.
-    LaunchedEffect(archiveWindowOffset) {
-        if (!channel.isArchive || archiveWindowOffset <= 0L) return@LaunchedEffect
-        val active = playerRef ?: return@LaunchedEffect
-        val url = streamUrl ?: return@LaunchedEffect
-        android.util.Log.d("SmotrishkaArchive", "seek window offset=$archiveWindowOffset url=$url")
-        active.setMediaItem(MediaItem.fromUri(url))
-        active.prepare()
-        active.playWhenReady = true
-    }
-
-    // Архив всегда начинаем с начала передачи: Media3 иначе встаёт у края окна.
-    LaunchedEffect(player) {
-        val active = player ?: return@LaunchedEffect
-        if (!channel.isArchive) return@LaunchedEffect
-        active.seekTo(ARCHIVE_START_POSITION_MS)
-        android.util.Log.d("SmotrishkaArchive", "start position forced to 0")
-    }
-
     DisposableEffect(player) {
         onDispose { player.release() }
     }
@@ -724,11 +752,16 @@ private fun PlayerContent(
     // пользователю не нужно вручную нажимать «играть».
     // Адрес, который играет сейчас: повтор должен идти туда же, а не в поток провайдера —
     // в режиме буфера и архива это разные адреса.
-    val currentStreamUrl by rememberUpdatedState(streamUrl)
+    val currentStreamUrl by rememberUpdatedState(playbackUrl)
+    val foreground by rememberUpdatedState(lifecycleActive)
 
-    DisposableEffect(player) {
+    DisposableEffect(player, archiveController, lifecycleActive, retry) {
+        // Одно окно архива продвигается ровно один раз: STATE_ENDED может прийти повторно.
+        var windowAdvanced = false
         val listener = object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
+                // В фоне не повторяем: уход в фон уже отменил ожидающую попытку.
+                if (!foreground) return
                 // Плеер не сдаётся: человек мог уснуть перед телевизором, а поток вернётся сам.
                 // Пауза растёт до потолка из настроек, попытки не заканчиваются.
                 val attempt = recoveryAttempts + 1
@@ -738,15 +771,22 @@ private fun PlayerContent(
                     "SmotrishkaPlayer",
                     "ошибка потока ${error.errorCodeName}, попытка $attempt через $pausedFor",
                 )
-                scope.launch {
-                    retryDelayMillis = pausedFor.inWholeMilliseconds
-                    retryDeadlineMillis = System.currentTimeMillis() + pausedFor.inWholeMilliseconds
-                    delay(pausedFor.inWholeMilliseconds)
+                retryDelayMillis = pausedFor.inWholeMilliseconds
+                retryDeadlineMillis = System.currentTimeMillis() + pausedFor.inWholeMilliseconds
+                retry.schedule(pausedFor.inWholeMilliseconds) {
+                    if (!foreground) return@schedule
                     retryDeadlineMillis = null
                     if (PlayerRecovery.shouldRecreate(attempt)) {
                         playerGeneration++
                     } else {
-                        player.setMediaItem(PlayerLive.mediaItem(currentStreamUrl ?: channel.streamUrl))
+                        val retryUrl = currentStreamUrl ?: channel.streamUrl
+                        player.setMediaItem(
+                            if (channel.isArchive) {
+                                MediaItem.fromUri(retryUrl)
+                            } else {
+                                PlayerLive.mediaItem(retryUrl)
+                            },
+                        )
                         player.prepare()
                         player.playWhenReady = true
                     }
@@ -780,41 +820,38 @@ private fun PlayerContent(
                     }
                     recoveryAttempts = 0
                     retryDeadlineMillis = null
+                    retry.cancel()
                 }
-                // Дошли до конца записанного: файл ещё растёт, продолжаем с той же позиции,
-                // когда в буфере прибавится данных.
+                // Окно провайдера закончилось: архив берёт следующее окно, не дожидаясь OSD.
+                // Для эфира файл ещё растёт — продолжаем с той же позиции, когда данных станет больше.
                 if (playbackState == Player.STATE_ENDED) {
-                    val position = player.currentPosition
-                    scope.launch {
-                        delay(END_OF_BUFFER_WAIT_MS)
-                        player.prepare()
-                        player.seekTo(position)
-                        player.playWhenReady = true
+                    if (channel.isArchive) {
+                        if (!windowAdvanced) {
+                            windowAdvanced = true
+                            archiveController.onWindowEnded(player.duration)
+                        }
+                    } else if (foreground) {
+                        val position = player.currentPosition
+                        retry.schedule(END_OF_BUFFER_WAIT_MS) {
+                            if (!foreground) return@schedule
+                            player.prepare()
+                            player.seekTo(position)
+                            player.playWhenReady = true
+                        }
                     }
                 }
             }
         }
         player.addListener(listener)
-        onDispose { player.removeListener(listener) }
-    }
-
-    // Плеер вообще не создался: пробуем снова с той же растущей паузой, без сообщений.
-    LaunchedEffect(channel.streamUrl, streamUrl, liveReady, player, playerGeneration, recoveryAttempts) {
-        if (streamUrl == null || player != null) return@LaunchedEffect
-        if (!liveReady && !channel.isArchive) return@LaunchedEffect
-        val attempt = recoveryAttempts + 1
-        recoveryAttempts = attempt
-        val pausedFor = PlayerRecovery.delayBefore(attempt, recoveryDelaySeconds.seconds)
-        android.util.Log.w("SmotrishkaPlayer", "плеер не создан, попытка $attempt через $pausedFor")
-        retryDelayMillis = pausedFor.inWholeMilliseconds
-        retryDeadlineMillis = System.currentTimeMillis() + pausedFor.inWholeMilliseconds
-        delay(pausedFor.inWholeMilliseconds)
-        retryDeadlineMillis = null
-        playerGeneration++
+        onDispose {
+            retry.cancel()
+            player.removeListener(listener)
+        }
     }
 
     // Плеер создан, но так и не дошёл до READY: пересоздаём, иначе экран застынет на крутилке.
-    LaunchedEffect(player, playerGeneration) {
+    LaunchedEffect(player, playerGeneration, lifecycleActive) {
+        if (!lifecycleActive) return@LaunchedEffect
         val active = player ?: return@LaunchedEffect
         delay(PlayerRecovery.FIRST_FRAME_TIMEOUT.inWholeMilliseconds)
         if (active.playbackState != Player.STATE_READY) {
@@ -830,7 +867,8 @@ private fun PlayerContent(
     // Сторож зависания: эфир играется из растущего файла, поэтому нельзя перескакивать
     // в начало (`seekToDefaultPosition`) — это и давало повтор куска. Продолжаем с той же позиции,
     // когда загрузчик допишет данные.
-    LaunchedEffect(player) {
+    LaunchedEffect(player, lifecycleActive) {
+        if (!lifecycleActive) return@LaunchedEffect
         var buffering = Duration.ZERO
         while (true) {
             delay(PlayerRecovery.WATCHDOG_INTERVAL)
@@ -866,7 +904,7 @@ private fun PlayerContent(
             !programmeVisible
         ) {
             withFrameNanos { }
-            runCatching { rootFocus.requestFocus() }
+            runCatchingCancellable { rootFocus.requestFocus() }
         }
     }
 
@@ -926,7 +964,7 @@ private fun PlayerContent(
                 // OSD открыт, но фокус остался на плеере: переводим его внутрь OSD,
                 // иначе крестовина и OK «не отзываются».
                 if (controlsState.osdVisible && !osdFocused && !channelsVisible && !recentsVisible) {
-                    runCatching { osdFocus.play.requestFocus() }
+                    runCatchingCancellable { osdFocus.play.requestFocus() }
                 }
                 // Любое действие пультом при открытом OSD сбрасывает таймер автоскрытия:
                 // раньше счёт шёл от открытия меню, и оно гасло прямо во время навигации.
@@ -1133,8 +1171,8 @@ private fun PlayerContent(
             ) {
                 Text(
                     text = when {
-                    archiveError != null -> archiveError!!
-                    channel.isArchive -> "Готовим архив… $archivePercent %"
+                    channel.isArchive && archiveState.error != null -> archiveState.error!!
+                    channel.isArchive -> "Готовим архив…"
                     direct -> "Загрузка…"
                     else -> "Готовим буфер… $bufferedSeconds с"
                 },
@@ -1176,7 +1214,7 @@ private fun PlayerContent(
                 val visible = programmeState.layoutInfo.visibleItemsInfo.size.takeIf { it > 0 } ?: 5
                 programmeState.scrollToItem((nowIndex.coerceAtLeast(0) - visible / 2).coerceAtLeast(0))
                 withFrameNanos { }
-                runCatching { currentProgramme.requestFocus() }
+                runCatchingCancellable { currentProgramme.requestFocus() }
             }
             OverlaySurface(title = "Телепрограмма", onClose = { programmeVisible = false }) {
                 if (schedule.isEmpty()) {
@@ -1440,7 +1478,7 @@ private fun PlayerContent(
                         // иначе передача из прошлого выглядит завершённой и полоса залита.
                         // Общая позиция в архиве = проигранные окна + позиция внутри текущего.
                         val archivePositionMs = if (channel.isArchive) {
-                            archiveWindowOffset * 1000L + player.currentPosition
+                            archiveState.windowOffsetSeconds * 1000L + player.currentPosition
                         } else {
                             null
                         }
@@ -1472,14 +1510,10 @@ private fun PlayerContent(
                                     // Архив: перезапрашиваем окно с нужного места, экран не перезапускаем.
                                     seekHint = "Переход к ${progress.timeRange(ZoneId.systemDefault())
                                         .substringBefore('-').trim()} + ${targetOffset / 60_000} мин"
-                                    // Окно берём чуть раньше: иначе старт попадает в середину GOP
-                                    // и видео остаётся чёрным, пока не дойдёт до ключевого кадра.
-                                    archiveWindowOffset = (targetOffset / 1000 - ARCHIVE_SEEK_PAD_SECONDS)
-                                        .coerceAtLeast(0L)
-                                    archiveSeekInsideMs = ARCHIVE_SEEK_PAD_SECONDS * 1000L
-                                    // Свежий экземпляр плеера: смена источника на живом экземпляре
-                                    // оставляла чёрную картинку при работающем звуке.
-                                    archiveGeneration++
+                                    // Окно берётся чуть раньше цели: иначе старт попадает в середину
+                                    // GOP и видео остаётся чёрным до ключевого кадра. Контроллер
+                                    // сам зажимает запас у начала и отдаёт одно состояние плееру.
+                                    archiveController.seekTo(targetOffset)
                                 } else if (ageSeconds > LIVE_WINDOW_SECONDS) {
                                     // За пределы живого окна тянется только архив.
                                     if (channel.archiveAvailable) {
@@ -1565,6 +1599,7 @@ private fun PlayerContent(
  *
  * @param url адрес потока;
  * @param bufferSeconds сколько секунд держать в буфере;
+ * @param headers заголовки канала для потока;
  * @param modifier размеры области;
  * @param fallback что показать, пока видео не готово.
  */
@@ -1573,6 +1608,7 @@ private fun PlayerContent(
 fun LivePreview(
     url: String,
     bufferSeconds: Int,
+    headers: StreamHeaders? = null,
     modifier: Modifier = Modifier,
     fallback: @Composable () -> Unit = {},
     // Сообщает наружу, есть ли кадры потока: пока их нет, плашка «Сейчас в эфире»
@@ -1583,11 +1619,20 @@ fun LivePreview(
     val scope = rememberCoroutineScope()
     val buffer = remember(bufferSeconds) { PlayerBuffer(bufferSeconds) }
     var ready by remember { mutableStateOf(false) }
+    var previewActive by remember { mutableStateOf(true) }
+    val previewForeground by rememberUpdatedState(previewActive)
+    val retry = remember(scope) { PlayerRetryController(scope) }
 
-    val player = remember { buildPlayer(context = context, url = url, buffer = buffer) }
+    // Заголовки входят в ключ: у канала с обязательным User-Agent старый экземпляр
+    // не должен продолжать ходить с заголовками предыдущего канала.
+    val player = remember(headers) {
+        buildPlayer(context = context, url = url, buffer = buffer, headers = headers)
+    }
 
     // Смена канала — только новый источник: сам плеер остаётся живым.
     LaunchedEffect(url) {
+        // Старая отложенная попытка не должна разбудить плеер уже для нового канала.
+        retry.cancel()
         ready = false
         onFramesReady(false)
         // Старый кадр не должен висеть, пока готовится новый поток: гасим прежнюю сессию,
@@ -1608,21 +1653,25 @@ fun LivePreview(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                if (attempts >= PlayerRecovery.MAX_ATTEMPTS) return
+                if (attempts >= PlayerRecovery.MAX_ATTEMPTS || !previewForeground) return
                 attempts++
-                scope.launch {
-                    delay(PlayerRecovery.delayBefore(attempts))
+                retry.schedule(PlayerRecovery.delayBefore(attempts).inWholeMilliseconds) {
+                    if (!previewForeground) return@schedule
                     player.prepare()
                     player.playWhenReady = true
                 }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == Player.STATE_READY) attempts = 0
+                if (playbackState == Player.STATE_READY) {
+                    attempts = 0
+                    retry.cancel()
+                }
             }
         }
         player.addListener(listener)
         onDispose {
+            retry.cancel()
             player.removeListener(listener)
             player.release()
         }
@@ -1635,11 +1684,14 @@ fun LivePreview(
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_STOP -> {
+                    previewActive = false
+                    retry.cancel()
                     player.pause()
                     player.stop()
                 }
 
                 Lifecycle.Event.ON_START -> {
+                    previewActive = true
                     if (player.playbackState == Player.STATE_IDLE) {
                         player.prepare()
                         player.play()
@@ -1655,7 +1707,8 @@ fun LivePreview(
 
     // Сторож зависания: превью не должно навсегда остаться на одном кадре или чёрным.
     // Молча перезапускаем поток с живого края — это короткая пауза, а не «залипание».
-    LaunchedEffect(player) {
+    LaunchedEffect(player, previewActive) {
+        if (!previewActive) return@LaunchedEffect
         var buffering = Duration.ZERO
         while (true) {
             delay(PlayerRecovery.WATCHDOG_INTERVAL)
@@ -1704,7 +1757,8 @@ fun LivePreview(
  *
  * @param context контекст;
  * @param url адрес потока;
- * @param buffer параметры буфера из настроек.
+ * @param buffer параметры буфера из настроек;
+ * @param headers заголовки канала для потока.
  */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 private fun buildPlayer(
@@ -1714,6 +1768,7 @@ private fun buildPlayer(
     quality: VideoQuality = VideoQuality.AUTO,
     live: Boolean = true,
     startPositionMs: Long = 0L,
+    headers: StreamHeaders? = null,
 ): ExoPlayer = PlayerEngine.build(
     context = context,
     url = url,
@@ -1721,6 +1776,7 @@ private fun buildPlayer(
     quality = quality,
     live = live,
     startPositionMs = startPositionMs,
+    headers = headers,
 )
 
 /** Переключает паузу и сообщает логике OSD новое намерение. */
@@ -1821,18 +1877,6 @@ private val THUMB_SIZE = 18.dp
 
 /** Кружок в фокусе крупнее и акцентный — видно, где перемотка. */
 private val THUMB_FOCUSED_SIZE = 26.dp
-
-/** Сколько ждём первый сегмент архива, прежде чем сказать, что его нет. */
-private const val ARCHIVE_START_TIMEOUT_MS = 25_000L
-
-/** Запас перед точкой перемотки: попадаем в ключевой кадр, а не в чёрный экран. */
-private const val ARCHIVE_SEEK_PAD_SECONDS = 12L
-
-/** Сколько секунд архива ждём до создания плеера (пустой плейлист Media3 не пережёвывает). */
-private const val ARCHIVE_MIN_SEGMENT_SECONDS = 30L
-
-/** Архив начинаем с нуля записи. */
-private const val ARCHIVE_START_POSITION_MS = 0L
 
 private const val ANOMALY_POLL_MS = 1_000L
 

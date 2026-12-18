@@ -1,23 +1,27 @@
 package com.mops1k.smotrishka.tv.ui.onboarding
 
-import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.mops1k.smotrishka.tv.core.data.CatalogUpdateResult
 import com.mops1k.smotrishka.tv.core.data.CatalogUpdater
 import com.mops1k.smotrishka.tv.core.data.SourceRepository
+import com.mops1k.smotrishka.tv.core.data.UpdateScheduler
 import com.mops1k.smotrishka.tv.core.data.backup.SettingsBackupService
 import com.mops1k.smotrishka.tv.core.data.backup.SettingsImportResult
+import com.mops1k.smotrishka.tv.di.IoDispatcher
 import com.mops1k.smotrishka.tv.epg.EpgUpdater
 import com.mops1k.smotrishka.tv.core.model.PlaylistSource
+import com.mops1k.smotrishka.tv.ui.common.DocumentFileIo
 import dagger.hilt.android.lifecycle.HiltViewModel
-import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
+import com.mops1k.smotrishka.tv.core.data.runCatchingCancellable
 
 /**
  * Экран подключения источника.
@@ -30,7 +34,9 @@ import javax.inject.Inject
  * @param updater загрузка каталога;
  * @param epgUpdater фоновая догрузка программы передач;
  * @param backupService восстановление настроек из файла;
- * @param context контекст приложения для чтения файла настроек.
+ * @param documentFileIo чтение файла настроек вне главного потока;
+ * @param updateScheduler отмена отложенных фоновых обновлений перед сменой источника;
+ * @param ioDispatcher диспетчер импорта настроек.
  */
 @HiltViewModel
 class OnboardingViewModel @Inject constructor(
@@ -38,7 +44,9 @@ class OnboardingViewModel @Inject constructor(
     private val updater: CatalogUpdater,
     private val epgUpdater: EpgUpdater,
     private val backupService: SettingsBackupService,
-    @ApplicationContext private val context: Context,
+    private val documentFileIo: DocumentFileIo,
+    private val updateScheduler: UpdateScheduler,
+    @IoDispatcher private val ioDispatcher: CoroutineDispatcher,
 ) : ViewModel() {
 
     private val _state = MutableStateFlow<OnboardingUiState>(OnboardingUiState.Idle)
@@ -77,7 +85,8 @@ class OnboardingViewModel @Inject constructor(
 
             // Любой сбой на устройстве (сеть, шифрование, база) должен показываться текстом,
             // а не ронять приложение.
-            runCatching {
+            runCatchingCancellable {
+                updateScheduler.cancelPendingRefresh()
                 when (val result = updater.updateCatalogOnly(source)) {
                     is CatalogUpdateResult.Success -> {
                         sourceRepository.save(source, displayName(source))
@@ -114,13 +123,10 @@ class OnboardingViewModel @Inject constructor(
             _state.value = OnboardingUiState.Loading
 
             // Ошибка чтения файла, разбора и сети — текст на экране, а не падение.
-            runCatching {
-                val text = context.contentResolver.openInputStream(uri)
-                    ?.bufferedReader()
-                    ?.use { it.readText() }
-                    ?: error("не удалось открыть файл")
-
-                when (val imported = backupService.importJson(text)) {
+            runCatchingCancellable {
+                val text = documentFileIo.readText(uri).getOrThrow()
+                val imported = withContext(ioDispatcher) { backupService.importJson(text) }
+                when (imported) {
                     is SettingsImportResult.Failure -> {
                         _state.value = OnboardingUiState.Error(imported.reason)
                     }
@@ -129,8 +135,9 @@ class OnboardingViewModel @Inject constructor(
                         val source = sourceRepository.active()
                         if (source == null) {
                             _state.value = OnboardingUiState.Error("В файле нет источника каналов")
-                            return@runCatching
+                            return@runCatchingCancellable
                         }
+                        updateScheduler.cancelPendingRefresh()
                         when (val updated = updater.updateCatalogOnly(source)) {
                             is CatalogUpdateResult.Success -> {
                                 _state.value = OnboardingUiState.Success

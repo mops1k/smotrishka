@@ -18,7 +18,11 @@ class EpgMapper {
     fun toModel(entity: EpgChannelEntity): EpgChannel =
         EpgChannel(id = entity.id, displayName = entity.displayName, iconUrl = entity.iconUrl)
 
-    fun toEntity(programme: Programme): ProgrammeEntity =
+    fun toEntity(
+        programme: Programme,
+        owner: String = PROGRAMME_OWNER_PROVIDER,
+        importToken: String = "",
+    ): ProgrammeEntity =
         ProgrammeEntity(
             channelId = programme.channelId,
             startAt = programme.start.toEpochMilli(),
@@ -28,6 +32,8 @@ class EpgMapper {
             description = programme.description,
             catchupId = programme.catchupId,
             iconUrl = programme.iconUrl,
+            owner = owner,
+            importToken = importToken,
         )
 
     fun toModel(entity: ProgrammeEntity): Programme =

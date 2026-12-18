@@ -1,5 +1,6 @@
 package com.mops1k.smotrishka.tv.core.data.backup
 
+import com.google.gson.annotations.SerializedName
 import com.mops1k.smotrishka.tv.core.data.AspectMode
 import com.mops1k.smotrishka.tv.core.data.AudioLanguage
 import com.mops1k.smotrishka.tv.core.data.PlayerSettingsStore
@@ -21,14 +22,14 @@ import com.mops1k.smotrishka.tv.core.data.VideoQuality
  * @param update настройки обновления приложения.
  */
 data class SettingsBackup(
-    val schema: Int = SCHEMA_VERSION,
-    val exportedAtMillis: Long = 0L,
-    val source: Source? = null,
-    val player: Player = Player(),
-    val guides: List<Guide> = emptyList(),
-    val favorites: List<String> = emptyList(),
-    val vod: Vod? = null,
-    val update: Update = Update(),
+    @SerializedName("schema") val schema: Int = SCHEMA_VERSION,
+    @SerializedName("exportedAtMillis") val exportedAtMillis: Long = 0L,
+    @SerializedName("source") val source: Source? = null,
+    @SerializedName("player") val player: Player = Player(),
+    @SerializedName("guides") val guides: List<Guide> = emptyList(),
+    @SerializedName("favorites") val favorites: List<String> = emptyList(),
+    @SerializedName("vod") val vod: Vod? = null,
+    @SerializedName("update") val update: Update = Update(),
 ) {
 
     /**
@@ -43,13 +44,13 @@ data class SettingsBackup(
      * @param password пароль Xtream.
      */
     data class Source(
-        val kind: String,
-        val url: String? = null,
-        val name: String? = null,
-        val code: String? = null,
-        val server: String? = null,
-        val username: String? = null,
-        val password: String? = null,
+        @SerializedName("kind") val kind: String,
+        @SerializedName("url") val url: String? = null,
+        @SerializedName("name") val name: String? = null,
+        @SerializedName("code") val code: String? = null,
+        @SerializedName("server") val server: String? = null,
+        @SerializedName("username") val username: String? = null,
+        @SerializedName("password") val password: String? = null,
     )
 
     /**
@@ -69,18 +70,18 @@ data class SettingsBackup(
      * @param directStream прямой поток или собственный буфер.
      */
     data class Player(
-        val bufferSeconds: Int = PlayerSettingsStore.DEFAULT_BUFFER_SECONDS,
-        val osdHideSeconds: Int = PlayerSettingsStore.DEFAULT_OSD_HIDE_SECONDS,
-        val videoQuality: String = VideoQuality.AUTO.name,
-        val recoveryDelaySeconds: Int = PlayerSettingsStore.DEFAULT_RECOVERY_DELAY_SECONDS,
-        val audioLanguage: String = AudioLanguage.RUSSIAN.name,
-        val dataSaver: Boolean = false,
-        val watchNextEnabled: Boolean = PlayerSettingsStore.DEFAULT_WATCH_NEXT_ENABLED,
-        val watchNextLimit: Int = PlayerSettingsStore.DEFAULT_WATCH_NEXT_LIMIT,
-        val epgWindowHours: Int = PlayerSettingsStore.DEFAULT_EPG_WINDOW_HOURS,
-        val archiveDepthHours: Int = PlayerSettingsStore.DEFAULT_ARCHIVE_DEPTH_HOURS,
-        val aspectMode: String = AspectMode.FIT.name,
-        val directStream: Boolean = true,
+        @SerializedName("bufferSeconds") val bufferSeconds: Int = PlayerSettingsStore.DEFAULT_BUFFER_SECONDS,
+        @SerializedName("osdHideSeconds") val osdHideSeconds: Int = PlayerSettingsStore.DEFAULT_OSD_HIDE_SECONDS,
+        @SerializedName("videoQuality") val videoQuality: String = VideoQuality.AUTO.name,
+        @SerializedName("recoveryDelaySeconds") val recoveryDelaySeconds: Int = PlayerSettingsStore.DEFAULT_RECOVERY_DELAY_SECONDS,
+        @SerializedName("audioLanguage") val audioLanguage: String = AudioLanguage.RUSSIAN.name,
+        @SerializedName("dataSaver") val dataSaver: Boolean = false,
+        @SerializedName("watchNextEnabled") val watchNextEnabled: Boolean = PlayerSettingsStore.DEFAULT_WATCH_NEXT_ENABLED,
+        @SerializedName("watchNextLimit") val watchNextLimit: Int = PlayerSettingsStore.DEFAULT_WATCH_NEXT_LIMIT,
+        @SerializedName("epgWindowHours") val epgWindowHours: Int = PlayerSettingsStore.DEFAULT_EPG_WINDOW_HOURS,
+        @SerializedName("archiveDepthHours") val archiveDepthHours: Int = PlayerSettingsStore.DEFAULT_ARCHIVE_DEPTH_HOURS,
+        @SerializedName("aspectMode") val aspectMode: String = AspectMode.FIT.name,
+        @SerializedName("directStream") val directStream: Boolean = true,
     )
 
     /**
@@ -89,7 +90,10 @@ data class SettingsBackup(
      * @param url адрес гида;
      * @param name имя для настроек.
      */
-    data class Guide(val url: String, val name: String = "")
+    data class Guide(
+        @SerializedName("url") val url: String,
+        @SerializedName("name") val name: String = "",
+    )
 
     /**
      * Медиатека в файле настроек.
@@ -103,9 +107,9 @@ data class SettingsBackup(
      * @param favorites избранные карточки.
      */
     data class Vod(
-        val url: String? = null,
-        val key: String? = null,
-        val favorites: List<Favorite> = emptyList(),
+        @SerializedName("url") val url: String? = null,
+        @SerializedName("key") val key: String? = null,
+        @SerializedName("favorites") val favorites: List<Favorite> = emptyList(),
     )
 
     /**
@@ -126,19 +130,19 @@ data class SettingsBackup(
      * @param addedAtMillis когда добавили в избранное.
      */
     data class Favorite(
-        val titleId: Int,
-        val title: String,
-        val year: Int? = null,
-        val posterUrl: String? = null,
-        val previewPosterUrl: String? = null,
-        val description: String? = null,
-        val kind: String = "STREAM",
-        val durationSeconds: Long? = null,
-        val isFhd: Boolean = false,
-        val is4k: Boolean = false,
-        val isHdr: Boolean = false,
-        val ageLimit: Int? = null,
-        val addedAtMillis: Long = 0L,
+        @SerializedName("titleId") val titleId: Int,
+        @SerializedName("title") val title: String,
+        @SerializedName("year") val year: Int? = null,
+        @SerializedName("posterUrl") val posterUrl: String? = null,
+        @SerializedName("previewPosterUrl") val previewPosterUrl: String? = null,
+        @SerializedName("description") val description: String? = null,
+        @SerializedName("kind") val kind: String = "STREAM",
+        @SerializedName("durationSeconds") val durationSeconds: Long? = null,
+        @SerializedName("isFhd") val isFhd: Boolean = false,
+        @SerializedName("is4k") val is4k: Boolean = false,
+        @SerializedName("isHdr") val isHdr: Boolean = false,
+        @SerializedName("ageLimit") val ageLimit: Int? = null,
+        @SerializedName("addedAtMillis") val addedAtMillis: Long = 0L,
     )
 
     /**
@@ -148,8 +152,8 @@ data class SettingsBackup(
      * @param wifiOnly проверять и скачивать автоматически только по Wi-Fi.
      */
     data class Update(
-        val includePrereleases: Boolean = false,
-        val wifiOnly: Boolean = true,
+        @SerializedName("includePrereleases") val includePrereleases: Boolean = false,
+        @SerializedName("wifiOnly") val wifiOnly: Boolean = true,
     )
 
     companion object {

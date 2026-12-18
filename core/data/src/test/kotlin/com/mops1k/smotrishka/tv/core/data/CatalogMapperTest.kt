@@ -1,6 +1,7 @@
 package com.mops1k.smotrishka.tv.core.data
 
 import com.google.common.truth.Truth.assertThat
+import com.google.gson.JsonParser
 import com.mops1k.smotrishka.tv.core.model.ArchiveInfo
 import com.mops1k.smotrishka.tv.core.model.CatchupMode
 import com.mops1k.smotrishka.tv.core.model.Category
@@ -39,6 +40,37 @@ class CatalogMapperTest {
         val restored = mapper.toModel(mapper.toEntity(channel))
 
         assertThat(restored).isEqualTo(channel)
+    }
+
+    @Test
+    fun `заголовки потока пишутся и читаются с прежними JSON-ключами`() {
+        val headers = StreamHeaders(
+            userAgent = "SuperPlayer/1.0",
+            referrer = "http://ref.example.com/",
+            headers = mapOf("X-Token" to "abc"),
+        )
+        val channel = Channel(
+            id = ChannelId("three"),
+            name = "Третий",
+            streamUrl = "http://example.com/3.m3u8",
+            headers = headers,
+        )
+
+        val entity = mapper.toEntity(channel)
+        val json = JsonParser.parseString(requireNotNull(entity.headersJson)).asJsonObject
+
+        assertThat(json.keySet()).containsExactly("userAgent", "referrer", "headers").inOrder()
+        assertThat(json.getAsJsonObject("headers").keySet()).containsExactly("X-Token")
+
+        val restored = mapper.toModel(
+            entity.copy(
+                headersJson = """
+                    {"userAgent":"SuperPlayer/1.0","referrer":"http://ref.example.com/","headers":{"X-Token":"abc"}}
+                """.trimIndent(),
+            ),
+        )
+
+        assertThat(restored.headers).isEqualTo(headers)
     }
 
     @Test

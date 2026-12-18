@@ -58,6 +58,8 @@ jobs:
           ./gradlew --no-daemon --console=plain
           :core:data:testDebugUnitTest
           :core:playlist:testDebugUnitTest
+          :core:vod-domain:testDebugUnitTest
+          :core:vod-data:testDebugUnitTest
           :app:testDebugUnitTest
 
       - name: Версия и тег
@@ -150,6 +152,13 @@ jobs:
           ./gradlew --no-daemon --console=plain
           :app:assembleRelease
           :app:assembleDebug
+
+      # R8: проверяем, что минификация не выкинула поля Gson-моделей.
+      - name: Проверка release R8/Gson
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.value }}
+          VERSION_CODE: ${{ github.run_number }}
+        run: ./gradlew --no-daemon --console=plain :app:verifyReleaseGson
 
       - name: Имена ассетов
         run: |

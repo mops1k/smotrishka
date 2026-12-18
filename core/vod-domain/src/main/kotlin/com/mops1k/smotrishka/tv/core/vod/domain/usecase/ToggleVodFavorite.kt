@@ -7,7 +7,6 @@ import com.mops1k.smotrishka.tv.core.vod.domain.model.VodTitle
 import com.mops1k.smotrishka.tv.core.vod.domain.port.VodClock
 import com.mops1k.smotrishka.tv.core.vod.domain.port.VodEventBus
 import com.mops1k.smotrishka.tv.core.vod.domain.port.VodFavoritesPort
-import kotlinx.coroutines.flow.first
 
 /**
  * Добавляет карточку в избранное медиатеки или убирает её оттуда.
@@ -32,15 +31,17 @@ class ToggleVodFavorite(
      */
     suspend operator fun invoke(title: VodTitle): VodFavoriteToggle {
         val now = clock.nowMillis()
-        val toggled = favoritesPort.favorites.first().toggle(title, now)
-        favoritesPort.replace(toggled.favorites)
+        val updated = favoritesPort.update { current ->
+            current.toggle(title, now).favorites
+        }
+        val added = updated.contains(title.id)
         eventBus.publish(
-            if (toggled.added) {
+            if (added) {
                 VodFavoriteAdded(titleId = title.id, title = title, occurredAtMillis = now)
             } else {
                 VodFavoriteRemoved(titleId = title.id, occurredAtMillis = now)
             },
         )
-        return toggled
+        return VodFavoriteToggle(favorites = updated, added = added)
     }
 }

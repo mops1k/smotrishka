@@ -26,6 +26,8 @@ import com.mops1k.smotrishka.tv.core.vod.domain.port.VodTitlePort
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Подделки портов домена для тестов: собственные типы не мокаем — пишем простые in-memory
@@ -82,39 +84,63 @@ internal class InMemoryVodConfigPort : VodConfigPort {
 /** Избранное в памяти. */
 internal class InMemoryVodFavoritesPort : VodFavoritesPort {
 
+    private val mutex = Mutex()
+
     private val state = MutableStateFlow(VodFavorites())
 
     override val favorites: Flow<VodFavorites> = state
 
     override suspend fun replace(favorites: VodFavorites) {
-        state.value = favorites
+        mutex.withLock { state.value = favorites }
+    }
+
+    override suspend fun update(
+        transform: suspend (VodFavorites) -> VodFavorites,
+    ): VodFavorites = mutex.withLock {
+        val updated = transform(state.value)
+        state.value = updated
+        updated
     }
 
     override suspend fun clear() {
-        state.value = VodFavorites()
+        mutex.withLock { state.value = VodFavorites() }
     }
 }
 
 /** История просмотра в памяти. */
 internal class InMemoryVodProgressPort : VodPlaybackProgressPort {
 
+    private val mutex = Mutex()
+
     private val state = MutableStateFlow<List<VodPlaybackProgress>>(emptyList())
 
     override val progress: Flow<List<VodPlaybackProgress>> = state
 
     override suspend fun save(progress: VodPlaybackProgress) {
-        state.value = state.value.filterNot { it.titleId == progress.titleId } + progress
+        mutex.withLock {
+            state.value = state.value.filterNot { it.titleId == progress.titleId } + progress
+        }
+    }
+
+    override suspend fun update(
+        titleId: VodTitleId,
+        transform: suspend (VodPlaybackProgress?) -> VodPlaybackProgress,
+    ): VodPlaybackProgress = mutex.withLock {
+        val existing = state.value.firstOrNull { it.titleId == titleId }
+        val updated = transform(existing)
+        state.value = state.value.filterNot { it.titleId == titleId } + updated
+        updated
     }
 
     override suspend fun clear() {
-        state.value = emptyList()
+        mutex.withLock { state.value = emptyList() }
     }
 }
 
 /** Портал, отдающий заранее заданные категории или ошибку. */
 internal class FakeVodPortalPort(
     private val categories: List<VodCategory> = listOf(VodCategory(VodCategoryId(1), "фильмы", 2)),
-    private val failure: VodFailure? = null,
+    var failure: VodFailure? = null,
 ) : VodPortalPort {
 
     /** Сколько раз к порталу обратились. */

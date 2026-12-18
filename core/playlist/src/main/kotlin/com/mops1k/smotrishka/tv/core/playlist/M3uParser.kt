@@ -26,6 +26,8 @@ import java.util.Locale
  * - строки-комментарии и мусор вне `#EXTINF` игнорируются.
  *
  * Парсер синхронный и не делает ввода-вывода: текст плейлиста передаётся целиком.
+ * Строки читаются ленивой последовательностью без промежуточного списка — большой плейлист
+ * не создаёт лишнюю копию в памяти.
  */
 class M3uParser {
 
@@ -45,22 +47,6 @@ class M3uParser {
      *   (обычно адрес самого плейлиста).
      */
     fun parse(text: String, baseUrl: String? = null): M3uParseResult {
-        val lines = text
-            .removePrefix(BOM)
-            .lineSequence()
-            .map(String::trim)
-            .filter(String::isNotEmpty)
-            .toList()
-
-        if (lines.isEmpty()) {
-            return M3uParseResult.Success(Playlist(categories = emptyList(), channels = emptyList()))
-        }
-
-        val looksLikePlaylist = lines.any { it.startsWith(EXTM3U) || it.startsWith(EXTINF) }
-        if (!looksLikePlaylist) {
-            return M3uParseResult.Failure("Текст не похож на плейлист M3U: нет ни #EXTM3U, ни #EXTINF")
-        }
-
         val categories = linkedMapOf<String, Category>()
         val channels = mutableListOf<Channel>()
 
@@ -68,8 +54,19 @@ class M3uParser {
         var pendingGroup: String? = null
         var pendingHeaders = linkedMapOf<String, String>()
         var epgUrl: String? = null
+        var sawLine = false
+        var looksLikePlaylist = false
+        var firstLine = true
 
-        for (line in lines) {
+        for (rawLine in text.lineSequence()) {
+            val withoutBom = if (firstLine) rawLine.removePrefix(BOM) else rawLine
+            firstLine = false
+            val line = withoutBom.trim()
+            if (line.isEmpty()) continue
+            sawLine = true
+            if (line.startsWith(EXTM3U) || line.startsWith(EXTINF)) {
+                looksLikePlaylist = true
+            }
             when {
                 line.startsWith(EXTM3U) -> {
                     epgUrl = parseEpgUrl(line.removePrefix(EXTM3U))?.let { resolveUrl(it, baseUrl) }
@@ -112,6 +109,13 @@ class M3uParser {
                     }
                 }
             }
+        }
+
+        if (!sawLine) {
+            return M3uParseResult.Success(Playlist(categories = emptyList(), channels = emptyList()))
+        }
+        if (!looksLikePlaylist) {
+            return M3uParseResult.Failure("Текст не похож на плейлист M3U: нет ни #EXTM3U, ни #EXTINF")
         }
 
         return M3uParseResult.Success(

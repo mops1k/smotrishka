@@ -34,6 +34,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.mops1k.smotrishka.tv.core.designsystem.theme.TvColors
 import com.mops1k.smotrishka.tv.core.designsystem.theme.TvRadius
 import com.mops1k.smotrishka.tv.core.designsystem.theme.TvType
+import com.mops1k.smotrishka.tv.ui.common.consumeTaps
 import kotlinx.coroutines.delay
 import java.time.Instant
 import java.time.ZoneId
@@ -83,6 +84,7 @@ fun ArchivePickerDialog(
             modifier = Modifier
                 .fillMaxSize()
                 .background(TvColors.scrim)
+                .clickable(onClick = onDismiss)
                 .padding(20.dp),
             contentAlignment = Alignment.Center,
         ) {
@@ -91,6 +93,7 @@ fun ArchivePickerDialog(
                 modifier = Modifier
                     .widthIn(max = 520.dp)
                     .fillMaxWidth()
+                    .consumeTaps()
                     .background(TvColors.panel, shape)
                     .padding(20.dp),
             ) {

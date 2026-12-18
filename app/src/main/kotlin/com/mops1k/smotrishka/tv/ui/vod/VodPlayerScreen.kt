@@ -27,6 +27,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -68,6 +69,7 @@ import com.mops1k.smotrishka.tv.ui.player.osd.rememberPlayerOsdFocus
 import com.mops1k.smotrishka.tv.ui.player.osd.rememberPlayerClockText
 import com.mops1k.smotrishka.tv.ui.player.osd.PlayerSeekBar
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * VOD-плеер медиатеки: HLS-поток фильма или серии, пауза, перемотка ±10 секунд, сохранение
@@ -111,10 +113,20 @@ fun VodPlayerScreen(
         }
     }
 
-    // «Назад» сохраняет позицию: вернувшись, пользователь увидит «Продолжить».
+    val leaveScope = rememberCoroutineScope()
+    var leaving by remember { mutableStateOf(false) }
+    // «Назад» сохраняет позицию и только потом уходит: запись не должна оборваться
+    // вместе со скоупом при навигации.
     fun leave() {
-        player?.let { viewModel.saveProgress(it.currentPosition, it.duration.takeIf { d -> d > 0 }) }
-        onBack()
+        if (leaving) return
+        leaving = true
+        val current = player
+        val position = current?.currentPosition ?: 0L
+        val duration = current?.duration?.takeIf { d -> d > 0 }
+        leaveScope.launch {
+            viewModel.saveProgressAndWait(position, duration)
+            onBack()
+        }
     }
 
     BackHandler { leave() }
@@ -122,7 +134,13 @@ fun VodPlayerScreen(
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == Player.STATE_ENDED) viewModel.onPlaybackEnded()
+                if (playbackState == Player.STATE_ENDED) {
+                    val current = player ?: return
+                    viewModel.onPlaybackEnded(
+                        positionMillis = current.currentPosition,
+                        durationMillis = current.duration.takeIf { d -> d > 0 },
+                    )
+                }
             }
         }
         player?.addListener(listener)

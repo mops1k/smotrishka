@@ -24,6 +24,7 @@ import com.mops1k.smotrishka.tv.ui.player.RecentChannelRef
 import com.mops1k.smotrishka.tv.core.model.EpgChannel
 import com.mops1k.smotrishka.tv.core.model.Playlist
 import com.mops1k.smotrishka.tv.core.model.Programme
+import com.mops1k.smotrishka.tv.core.model.StreamHeaders
 import com.mops1k.smotrishka.tv.core.playlist.EpgMatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -215,8 +216,10 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun `архивная передача открывается с параметрами utc и lutc`() = runTest {
+    fun `архивная передача отдаёт параметры архива и не переписывает базовый адрес`() = runTest {
         val start = now.minusSeconds(7200)
+        val archive = ArchiveInfo(mode = CatchupMode.DEFAULT, days = 7)
+        val source = "http://example.com/arch/index.m3u8?token=abc"
         catalogStore.replaceCatalog(
             Playlist(
                 categories = listOf(Category(id = "кино", name = "Кино")),
@@ -224,10 +227,10 @@ class PlayerViewModelTest {
                     Channel(
                         id = ChannelId("arch"),
                         name = "Архивный",
-                        streamUrl = "http://example.com/arch/index.m3u8",
+                        streamUrl = source,
                         logoUrl = null,
                         categoryId = "кино",
-                        archive = ArchiveInfo(mode = CatchupMode.DEFAULT, days = 7),
+                        archive = archive,
                     ),
                 ),
             ),
@@ -237,10 +240,41 @@ class PlayerViewModelTest {
             .state
             .first { it !is PlayerUiState.Loading } as PlayerUiState.Content
 
-        // Адрес стабильный: только начало передачи. lutc подставляется в момент запроса
-        // в ArchiveRecorder (иначе обновление программы перезапускало архив).
-        assertThat(state.streamUrl).contains("utc=${start.epochSecond}")
-        assertThat(state.streamUrl).doesNotContain("lutc=")
+        // URL архива строит общий ArchiveUrlBuilder в плеере: ViewModel отдаёт только
+        // параметры канала и базовый адрес, не теряя токен из query.
+        assertThat(state.streamUrl).isEqualTo(source)
+        assertThat(state.archive).isEqualTo(archive)
+        assertThat(state.isArchive).isTrue()
+    }
+
+    @Test
+    fun `заголовки канала попадают в состояние плеера`() = runTest {
+        val headers = StreamHeaders(
+            userAgent = "TestPlayer/1.0",
+            referrer = "http://ref.example.com/",
+            headers = mapOf("Cookie" to "session=abc"),
+        )
+        catalogStore.replaceCatalog(
+            Playlist(
+                categories = listOf(Category(id = "кино", name = "Кино")),
+                channels = listOf(
+                    Channel(
+                        id = ChannelId("one"),
+                        name = "Канал",
+                        streamUrl = "http://example.com/one/index.m3u8",
+                        logoUrl = null,
+                        categoryId = "кино",
+                        headers = headers,
+                    ),
+                ),
+            ),
+        )
+
+        val state = viewModel("one")
+            .state
+            .first { it !is PlayerUiState.Loading } as PlayerUiState.Content
+
+        assertThat(state.headers).isEqualTo(headers)
     }
 
     @Test

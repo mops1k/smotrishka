@@ -1,5 +1,6 @@
 package com.mops1k.smotrishka.tv.ui.vod
 
+import com.mops1k.smotrishka.tv.core.data.limitLabel
 import com.mops1k.smotrishka.tv.core.vod.domain.error.VodFailure
 
 /**
@@ -27,4 +28,7 @@ fun VodFailure.toMessage(): String = when (this) {
 
     VodFailure.BadFormat ->
         "Портал вернул неожиданный ответ. Возможно, изменился формат медиатеки."
+
+    is VodFailure.ResponseTooLarge ->
+        "Портал вернул слишком большой ответ (больше ${limitLabel(maxBytes)})."
 }

@@ -12,6 +12,7 @@ import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.io.PushbackInputStream
 import java.io.StringReader
+import java.time.ZoneId
 import java.util.zip.GZIPInputStream
 import javax.xml.parsers.SAXParserFactory
 
@@ -24,8 +25,12 @@ import javax.xml.parsers.SAXParserFactory
  *
  * Программа без времени начала/конца или без канала пропускается: по такой передаче
  * невозможно ни показать ленту, ни построить архивный адрес.
+ *
+ * @param zoneId пояс для времени без явного смещения; по умолчанию — пояс устройства.
  */
-class XmltvParser {
+class XmltvParser(
+    private val zoneId: ZoneId = ZoneId.systemDefault(),
+) {
 
     /**
      * Разбирает XMLTV из строки.
@@ -64,7 +69,7 @@ class XmltvParser {
         from: java.time.Instant? = null,
         to: java.time.Instant? = null,
     ): XmltvParseResult {
-        val handler = XmltvHandler(from = from, to = to)
+        val handler = XmltvHandler(from = from, to = to, zoneId = zoneId)
 
         return try {
             val factory = SAXParserFactory.newInstance().apply { isNamespaceAware = false }
@@ -137,11 +142,13 @@ internal fun applySecurityFeatures(setFeature: (String, Boolean) -> Unit) {
  * SAX-обработчик XMLTV: собирает каналы и передачи.
  *
  * @param from начало окна программы, `null` — без ограничения;
- * @param to конец окна программы, `null` — без ограничения.
+ * @param to конец окна программы, `null` — без ограничения;
+ * @param zoneId пояс для времени XMLTV без смещения.
  */
 private class XmltvHandler(
     private val from: java.time.Instant? = null,
     private val to: java.time.Instant? = null,
+    private val zoneId: ZoneId = ZoneId.systemDefault(),
 ) : DefaultHandler() {
 
     private val channels = mutableListOf<EpgChannel>()
@@ -159,8 +166,8 @@ private class XmltvHandler(
             "display-name" -> startText(name)
 
             "programme" -> {
-                val start = XmltvTime.parse(attributes?.getValue("start"))
-                val stop = XmltvTime.parse(attributes?.getValue("stop"))
+                val start = XmltvTime.parse(attributes?.getValue("start"), zoneId)
+                val stop = XmltvTime.parse(attributes?.getValue("stop"), zoneId)
                 val channelId = attributes?.getValue("channel")
 
                 pendingProgramme = if (start != null && stop != null && stop.isAfter(start) && !channelId.isNullOrBlank()) {

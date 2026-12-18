@@ -38,6 +38,7 @@ import com.mops1k.smotrishka.tv.core.designsystem.component.tvFocusRing
 import com.mops1k.smotrishka.tv.core.designsystem.theme.TvColors
 import com.mops1k.smotrishka.tv.core.designsystem.theme.TvRadius
 import com.mops1k.smotrishka.tv.core.designsystem.theme.TvType
+import com.mops1k.smotrishka.tv.ui.common.consumeTaps
 import kotlinx.coroutines.delay
 
 /**
@@ -87,7 +88,7 @@ fun UpdatePromptDialog(
                 modifier = Modifier
                     .widthIn(max = 560.dp)
                     .fillMaxWidth()
-                    .clickable(enabled = false) {}
+                    .consumeTaps()
                     .clip(shape)
                     .background(TvColors.dialogBg)
                     .border(1.dp, TvColors.lineStrong, shape)

@@ -33,7 +33,8 @@ import java.time.temporal.ChronoUnit
  * @param clock источник текущего времени для обрезки окна EPG;
  * @param guideRepository гиды пользователя; `null` — дополнение выключено;
  * @param streamImporter потоковый импорт больших гидов;
- * @param guideState память о загрузках гидов для троттлинга; `null` — без троттлинга.
+ * @param guideState память о загрузках гидов для троттлинга; `null` — без троттлинга;
+ * @param epgTimeMigration одноразовая миграция времени EPG; `null` — не выполнять.
  */
 class CatalogUpdater(
     private val catalogStore: CatalogStore,
@@ -46,6 +47,7 @@ class CatalogUpdater(
     private val streamImporter: EpgStreamImporter? = null,
     private val guideState: EpgGuideStateStore? = null,
     private val importTracker: EpgImportTracker? = null,
+    private val epgTimeMigration: EpgTimeMigration? = null,
 ) {
 
     /**
@@ -62,10 +64,19 @@ class CatalogUpdater(
      * Работа идёт на [Dispatchers.IO]: сюда входят сетевые загрузки и разбор больших файлов,
      * которым нечего делать на главном потоке.
      *
-     * @param source настроенный источник.
+     * @param source настроенный источник;
+     * @param clearEpg очистить программу передач перед загрузкой (ручное обновление из
+     *   настроек): очистка идёт под тем же мьютексом, чтобы другой проход не успел
+     *   записать передачи между очисткой и заменой каталога.
      */
-    suspend fun update(source: PlaylistSource): UpdateResult = withContext(Dispatchers.IO) {
-        syncMutex.withLock { updateInternal(source) }
+    suspend fun update(
+        source: PlaylistSource,
+        clearEpg: Boolean = false,
+    ): UpdateResult = withContext(Dispatchers.IO) {
+        syncMutex.withLock {
+            if (clearEpg) epgStore.clear()
+            updateInternal(source)
+        }
     }
 
     /**
@@ -78,27 +89,32 @@ class CatalogUpdater(
      */
     suspend fun updateCatalogOnly(source: PlaylistSource): CatalogUpdateResult =
         withContext(Dispatchers.IO) {
-            val playlist = when (val loaded = playlistLoader.load(source)) {
-                is M3uParseResult.Failure -> return@withContext CatalogUpdateResult.Failure(loaded.reason)
-                is M3uParseResult.Success -> loaded.playlist
-            }
+            syncMutex.withLock {
+                val playlist = when (val loaded = playlistLoader.load(source)) {
+                    is M3uParseResult.Failure ->
+                        return@withLock CatalogUpdateResult.Failure(loaded.reason)
 
-            if (playlist.channels.isEmpty()) {
-                return@withContext CatalogUpdateResult.Failure(
-                    "Плейлист пуст: проверьте источник и код доступа",
+                    is M3uParseResult.Success -> loaded.playlist
+                }
+
+                if (playlist.channels.isEmpty()) {
+                    return@withLock CatalogUpdateResult.Failure(
+                        "Плейлист пуст: проверьте источник и код доступа",
+                    )
+                }
+
+                catalogStore.replaceCatalog(playlist)
+
+                CatalogUpdateResult.Success(
+                    channels = playlist.channels.size,
+                    categories = playlist.categories.size,
+                    epgUrl = playlist.epgUrl?.takeIf { it.isNotBlank() },
                 )
             }
-
-            catalogStore.replaceCatalog(playlist)
-
-            CatalogUpdateResult.Success(
-                channels = playlist.channels.size,
-                categories = playlist.categories.size,
-                epgUrl = playlist.epgUrl?.takeIf { it.isNotBlank() },
-            )
         }
 
     private suspend fun updateInternal(source: PlaylistSource): UpdateResult {
+        epgTimeMigration?.migrateIfNeeded()
         val playlist = when (val loaded = playlistLoader.load(source)) {
             is M3uParseResult.Failure -> return UpdateResult.Failure(loaded.reason)
             is M3uParseResult.Success -> loaded.playlist
@@ -142,6 +158,7 @@ class CatalogUpdater(
                     backHours = backHours,
                     forwardHours = EPG_FORWARD_HOURS,
                     catalogChannels = playlist.channels,
+                    provider = true,
                 )
             ) {
                 is EpgStreamResult.Success -> {
@@ -159,7 +176,7 @@ class CatalogUpdater(
                 reason = "Программа передач не загружена: ${loaded.reason}"
 
             is XmltvParseResult.Success -> {
-                epgStore.replace(loaded.epg)
+                epgStore.replaceProvider(loaded.epg)
                 epgStore.prune(now, backHours = backHours)
                 guideState?.markFetched(providerGuideKey(epgUrl), now)
                 programmes = loaded.epg.programmes.size
@@ -245,6 +262,7 @@ class CatalogUpdater(
         force: Boolean,
         forceRefresh: Boolean,
     ): UpdateResult {
+        epgTimeMigration?.migrateIfNeeded()
         val now = clock.instant()
         val epgWindow = settings.epgWindowHours.first().toLong()
         val archiveDepth = settings.archiveDepthHours.first().toLong()
@@ -256,7 +274,7 @@ class CatalogUpdater(
         var reason: String? = null
         var loadedProviderUrl: String? = null
 
-        val catalogChannels = runCatching { catalogStore.playlist().channels }.getOrDefault(emptyList())
+        val catalogChannels = runCatchingCancellable { catalogStore.playlist().channels }.getOrDefault(emptyList())
         val importer = streamImporter
         val url = epgUrl?.takeIf { it.isNotBlank() }
         if (force) {
@@ -283,6 +301,7 @@ class CatalogUpdater(
                     backHours = backHours,
                     forwardHours = EPG_FORWARD_HOURS,
                     catalogChannels = catalogChannels,
+                    provider = true,
                 )
             ) {
                 is EpgStreamResult.Success -> {
@@ -296,13 +315,12 @@ class CatalogUpdater(
                     reason = "Программа передач не загружена: ${imported.reason}"
             }
         } else {
-            epgStore.clear()
             when (val loaded = epgLoader.load(url = url, from = windowFrom, to = windowTo)) {
                 is XmltvParseResult.Failure ->
                     reason = "Программа передач не загружена: ${loaded.reason}"
 
                 is XmltvParseResult.Success -> {
-                    epgStore.replace(loaded.epg)
+                    epgStore.replaceProvider(loaded.epg)
                     epgStore.prune(now, backHours = backHours)
                     guideState?.markFetched(providerGuideKey(url), now)
                     programmes = loaded.epg.programmes.size
@@ -350,7 +368,7 @@ class CatalogUpdater(
         loadedProviderUrl: String?,
         force: Boolean = false,
     ): Int {
-        val guides = runCatching { guideRepository?.guides().orEmpty() }.getOrDefault(emptyList())
+        val guides = runCatchingCancellable { guideRepository?.guides().orEmpty() }.getOrDefault(emptyList())
         if (guides.isEmpty()) return 0
 
         val from = now.minus(backHours, ChronoUnit.HOURS)
@@ -419,6 +437,7 @@ class CatalogUpdater(
                     backHours = backHours,
                     forwardHours = EPG_FORWARD_HOURS,
                     catalogChannels = catalogChannels,
+                    provider = false,
                 )
             ) {
                 is EpgStreamResult.Success -> {
@@ -431,7 +450,10 @@ class CatalogUpdater(
                 }
 
                 is EpgStreamResult.Failure -> {
-                    android.util.Log.w("SmotrishkaSync", "epg guide: ${guide.name} ${imported.reason}")
+                    android.util.Log.w(
+                        "SmotrishkaSync",
+                        "epg guide: ${guide.name} ${RedactedUrl.text(imported.reason)}",
+                    )
                     0
                 }
             }
@@ -441,7 +463,7 @@ class CatalogUpdater(
             is XmltvParseResult.Failure -> {
                 android.util.Log.w(
                     "SmotrishkaSync",
-                    "epg guide: ${guide.name} не загружен: ${loaded.reason}",
+                    "epg guide: ${guide.name} не загружен: ${RedactedUrl.text(loaded.reason)}",
                 )
                 0
             }
@@ -483,7 +505,7 @@ class CatalogUpdater(
         if (!last.plus(GUIDE_REFRESH_HOURS, ChronoUnit.HOURS).isAfter(now)) return false
         // Программу могли очистить вручную или после импорта нового плейлиста: пустой
         // базе верить нельзя, даже если отметка о загрузке ещё свежая.
-        val coverageEnd = runCatching { epgStore.coverageEnd() }.getOrNull() ?: return false
+        val coverageEnd = runCatchingCancellable { epgStore.coverageEnd() }.getOrNull() ?: return false
         return coverageEnd.isAfter(now.plus(UpdateScheduler.GUIDE_LEAD_HOURS, ChronoUnit.HOURS))
     }
 
@@ -498,12 +520,12 @@ class CatalogUpdater(
     private suspend fun discardStaleImports(providerUrl: String?) {
         val active = buildSet {
             providerUrl?.let(::add)
-            runCatching { guideRepository?.guides().orEmpty() }
+            runCatchingCancellable { guideRepository?.guides().orEmpty() }
                 .getOrDefault(emptyList())
                 .forEach { add(it.url) }
         }
         if (active.isNotEmpty()) {
-            runCatching { importTracker?.discardExcept(active) }
+            runCatchingCancellable { importTracker?.discardExcept(active) }
         }
     }
 

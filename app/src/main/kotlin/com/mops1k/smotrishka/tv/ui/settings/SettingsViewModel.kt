@@ -1,8 +1,10 @@
 package com.mops1k.smotrishka.tv.ui.settings
 
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.mops1k.smotrishka.tv.core.data.AudioLanguage
+import com.mops1k.smotrishka.tv.core.data.RedactedUrl
 import com.mops1k.smotrishka.tv.core.data.AspectMode
 import com.mops1k.smotrishka.tv.core.data.CatalogStore
 import com.mops1k.smotrishka.tv.core.data.CatalogUpdater
@@ -11,14 +13,15 @@ import com.mops1k.smotrishka.tv.core.playlist.M3uParser
 import com.mops1k.smotrishka.tv.core.data.EpgGuideCheck
 import com.mops1k.smotrishka.tv.core.data.EpgGuideRepository
 import com.mops1k.smotrishka.tv.core.data.EpgGuideValidator
-import com.mops1k.smotrishka.tv.core.data.EpgStore
 import com.mops1k.smotrishka.tv.core.data.PlayerSettingsStore
 import com.mops1k.smotrishka.tv.core.data.SourceRepository
 import com.mops1k.smotrishka.tv.core.data.SyncStatusStore
+import com.mops1k.smotrishka.tv.core.data.UpdateScheduler
 import com.mops1k.smotrishka.tv.core.data.VideoQuality
 import com.mops1k.smotrishka.tv.core.data.watchnext.WatchNextSync
 import com.mops1k.smotrishka.tv.epg.EpgUpdateState
 import com.mops1k.smotrishka.tv.epg.EpgUpdater
+import com.mops1k.smotrishka.tv.ui.common.DocumentFileIo
 import com.mops1k.smotrishka.tv.core.model.EpgGuide
 import com.mops1k.smotrishka.tv.core.model.PlaylistSource
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -33,6 +36,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.net.URI
 import javax.inject.Inject
+import com.mops1k.smotrishka.tv.core.data.runCatchingCancellable
 
 /**
  * Экран настроек: активный источник, ручное обновление данных и настройки плеера.
@@ -44,17 +48,17 @@ import javax.inject.Inject
  * @param sourceRepository хранение активного источника;
  * @param playerSettingsStore настройки плеера (буферизация);
  * @param catalogUpdater обновление каталога и программы передач;
- * @param epgStore хранилище программы передач (очищается перед обновлением);
  * @param syncStatusStore последний результат обновления;
  * @param epgGuideRepository хранилище пользовательских гидов;
- * @param epgGuideValidator проверка гида перед сохранением.
+ * @param epgGuideValidator проверка гида перед сохранением;
+ * @param updateScheduler отмена отложенных фоновых обновлений перед ручным проходом;
+ * @param documentFileIo чтение выбранного файла плейлиста вне главного потока.
  */
 @HiltViewModel
 class SettingsViewModel @Inject constructor(
     private val sourceRepository: SourceRepository,
     private val playerSettingsStore: PlayerSettingsStore,
     private val catalogUpdater: CatalogUpdater,
-    private val epgStore: EpgStore,
     private val syncStatusStore: SyncStatusStore,
     private val catalogStore: CatalogStore,
     private val parser: M3uParser,
@@ -63,6 +67,8 @@ class SettingsViewModel @Inject constructor(
     private val epgGuideValidator: EpgGuideValidator,
     private val watchNextSync: WatchNextSync,
     private val epgUpdater: EpgUpdater,
+    private val updateScheduler: UpdateScheduler,
+    private val documentFileIo: DocumentFileIo,
 ) : ViewModel() {
 
     private val _state = MutableStateFlow<SettingsUiState>(SettingsUiState.Loading)
@@ -257,7 +263,7 @@ class SettingsViewModel @Inject constructor(
         // в init ViewModel читать настройку нельзя — это ломает тесты своими корутинами.
         // Языки для фильтра собираем из плейлиста: список нужен только в настройках.
         viewModelScope.launch {
-            val values = runCatching {
+            val values = runCatchingCancellable {
                 catalogStore.playlist().channels.mapNotNull { it.language?.takeIf(String::isNotBlank) }
             }.getOrDefault(emptyList())
             languagesState.value = values.distinct().sorted()
@@ -293,7 +299,7 @@ class SettingsViewModel @Inject constructor(
      */
     fun refreshEpgCompletely() {
         viewModelScope.launch {
-            val epgUrl = runCatching { catalogStore.playlist().epgUrl }.getOrNull()
+            val epgUrl = runCatchingCancellable { catalogStore.playlist().epgUrl }.getOrNull()
                 ?.takeIf { it.isNotBlank() }
             epgUpdater.update(epgUrl, force = true)
         }
@@ -373,9 +379,9 @@ class SettingsViewModel @Inject constructor(
             }
 
             _updating.value = true
-            epgStore.clear()
+            updateScheduler.cancelPendingRefresh()
 
-            val result = catalogUpdater.update(source)
+            val result = catalogUpdater.update(source, clearEpg = true)
             syncStatusStore.save(result, System.currentTimeMillis())
             _status.value = syncStatusStore.last()?.message
             _updating.value = false
@@ -414,6 +420,30 @@ class SettingsViewModel @Inject constructor(
     fun importPlaylist(text: String, fileName: String? = null, uri: String? = null) {
         // Работа идёт в фоновом импортёре: уход с экрана не должен обрывать загрузку программы.
         playlistImporter.import(text, fileName, uri)
+    }
+
+    /**
+     * Импортирует плейлист из выбранного системным проводником файла.
+     *
+     * Чтение содержимого, запрос имени и persistable-разрешения идут на IO-диспетчере:
+     * большой файл не блокирует главный поток, пока пользователь ждёт импорт.
+     *
+     * @param uri адрес файла из Storage Access Framework.
+     */
+    fun importPlaylistFromFile(uri: Uri) {
+        viewModelScope.launch {
+            documentFileIo.persistReadPermission(uri)
+            val text = documentFileIo.readText(uri).getOrElse { error ->
+                android.util.Log.e(
+                    "SmotrishkaSync",
+                    "read playlist file failed: ${error::class.simpleName}: " +
+                        RedactedUrl.text(error.message),
+                )
+                ""
+            }
+            val name = documentFileIo.displayName(uri)
+            importPlaylist(text = text, fileName = name, uri = uri.toString())
+        }
     }
 
     /**
@@ -490,7 +520,7 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch {
             playerSettingsStore.setWatchNextEnabled(enabled)
             if (!enabled) {
-                runCatching { watchNextSync.clear() }
+                runCatchingCancellable { watchNextSync.clear() }
                     .onFailure { error ->
                         android.util.Log.w("SmotrishkaSettings", "лента «Сейчас идёт» не удалена", error)
                     }
@@ -534,7 +564,7 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch { playerSettingsStore.setOsdHideSeconds(seconds) }
     }
 
-    private suspend fun buildState(): SettingsUiState = runCatching { loadState() }.getOrElse { error ->
+    private suspend fun buildState(): SettingsUiState = runCatchingCancellable { loadState() }.getOrElse { error ->
         SettingsUiState.Error("Не удалось прочитать источник: ${error.message ?: "неизвестная ошибка"}")
     }
 
@@ -565,7 +595,7 @@ class SettingsViewModel @Inject constructor(
     }
 
     private fun authorityOf(url: String): String =
-        runCatching { URI(url).authority ?: URI(url).host }.getOrNull().orEmpty().ifBlank { url }
+        runCatchingCancellable { URI(url).authority ?: URI(url).host }.getOrNull().orEmpty().ifBlank { url }
 
     private fun mask(secret: String): String =
         if (secret.length <= MASK_TAIL) "••••" else "••••" + secret.takeLast(MASK_TAIL)

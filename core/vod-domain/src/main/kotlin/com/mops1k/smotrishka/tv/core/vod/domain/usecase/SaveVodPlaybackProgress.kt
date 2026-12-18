@@ -7,7 +7,6 @@ import com.mops1k.smotrishka.tv.core.vod.domain.model.VodTitleId
 import com.mops1k.smotrishka.tv.core.vod.domain.port.VodClock
 import com.mops1k.smotrishka.tv.core.vod.domain.port.VodEventBus
 import com.mops1k.smotrishka.tv.core.vod.domain.port.VodPlaybackProgressPort
-import kotlinx.coroutines.flow.first
 
 /**
  * Сохраняет позицию просмотра.
@@ -42,14 +41,14 @@ class SaveVodPlaybackProgress(
         episodeNumber: VodEpisodeNumber? = null,
     ) {
         val now = clock.nowMillis()
-        val existing = progressPort.progress.first().firstOrNull { it.titleId == titleId }
-        val updated = (existing ?: VodPlaybackProgress(titleId = titleId))
-            .copy(
-                episodeId = episodeId ?: existing?.episodeId,
-                episodeNumber = episodeNumber ?: existing?.episodeNumber,
-            )
-            .withPosition(positionMillis = positionMillis, durationMillis = durationMillis, atMillis = now)
-        progressPort.save(updated)
+        val updated = progressPort.update(titleId) { existing ->
+            (existing ?: VodPlaybackProgress(titleId = titleId))
+                .copy(
+                    episodeId = episodeId ?: existing?.episodeId,
+                    episodeNumber = episodeNumber ?: existing?.episodeNumber,
+                )
+                .withPosition(positionMillis = positionMillis, durationMillis = durationMillis, atMillis = now)
+        }
         eventBus.publish(
             VodPlaybackProgressed(
                 titleId = titleId,

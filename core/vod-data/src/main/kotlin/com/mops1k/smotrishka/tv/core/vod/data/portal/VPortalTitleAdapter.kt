@@ -21,12 +21,12 @@ class VPortalTitleAdapter(private val client: VPortalClient) : VodTitlePort {
     ): VodResult<VodTitleDetails> {
         val payload = mapOf(FIELD_CMD to CMD_FLICK, FIELD_FID to titleId.value)
         return when (val response = client.post(config.url.value, config.key.value, payload)) {
-            is VodResult.Success -> {
+            is VodResult.Success -> mapVodResponse {
                 // Карточка в ответе повторяет список, но если портал её не прислал —
                 // показываем хотя бы название, чтобы экран не остался пустым.
                 val card = response.value.toTitle()
                     ?: VodTitle(id = titleId, title = UNKNOWN_TITLE)
-                VodResult.Success(response.value.toTitleDetails(fallback = card, listTitleId = titleId))
+                response.value.toTitleDetails(fallback = card, listTitleId = titleId)
             }
 
             is VodResult.Failure -> response
@@ -39,7 +39,7 @@ class VPortalTitleAdapter(private val client: VPortalClient) : VodTitlePort {
     ): VodResult<Map<VodQuality, String>> {
         val payload = mapOf(FIELD_CMD to CMD_FLICK, FIELD_FID to titleId.value)
         return when (val response = client.post(config.url.value, config.key.value, payload)) {
-            is VodResult.Success -> VodResult.Success(response.value.toQualityMap())
+            is VodResult.Success -> mapVodResponse { response.value.toQualityMap() }
             is VodResult.Failure -> response
         }
     }

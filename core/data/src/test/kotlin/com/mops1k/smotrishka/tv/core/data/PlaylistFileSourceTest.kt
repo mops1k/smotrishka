@@ -49,6 +49,18 @@ class PlaylistFileSourceTest {
     }
 
     @Test
+    fun `файл больше лимита даёт понятную ошибку`(): Unit = runBlocking {
+        val uri = Uri.parse("content://test/huge.m3u")
+        val bytes = "#EXTM3U\n#EXTINF:-1,Первый\nhttp://example.com/1.m3u8\n".toByteArray()
+        shadowOf(resolver).registerInputStream(uri, ByteArrayInputStream(bytes))
+        val limited = PlaylistFileSource(resolver, maxBytes = 8)
+
+        val result = limited.read(uri) as M3uParseResult.Failure
+
+        assertThat(result.reason).contains("слишком большой")
+    }
+
+    @Test
     fun `недоступный файл даёт понятную ошибку, а не исключение`(): Unit = runBlocking {
         val result = source.read("content://test/missing.m3u")
 

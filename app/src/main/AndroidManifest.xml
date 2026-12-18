@@ -22,7 +22,9 @@
          на телефоне работает через прежний обработчик (решение Александра 09.11.2026). -->
     <application
         android:name=".SmotrishkaApplication"
-        android:allowBackup="true"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
         android:banner="@drawable/app_banner"
         android:enableOnBackInvokedCallback="false"
         android:icon="@mipmap/ic_launcher"

@@ -49,6 +49,7 @@ import com.mops1k.smotrishka.tv.core.designsystem.theme.TvColors
 import com.mops1k.smotrishka.tv.core.designsystem.theme.TvDimens
 import com.mops1k.smotrishka.tv.core.designsystem.theme.TvRadius
 import com.mops1k.smotrishka.tv.core.designsystem.theme.TvType
+import com.mops1k.smotrishka.tv.ui.common.consumeTaps
 import com.mops1k.smotrishka.tv.core.vod.domain.model.VodTitle
 import com.mops1k.smotrishka.tv.core.vod.domain.model.VodTitleId
 
@@ -88,7 +89,7 @@ fun VodSearchOverlay(
                 .fillMaxWidth()
                 .padding(top = 28.dp, start = 24.dp, end = 24.dp)
                 // Панель перехватывает нажатия: клик по фону закрывает поиск, клик по панели — нет.
-                .clickable(enabled = false) {},
+                .consumeTaps(),
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
                 OutlinedTextField(

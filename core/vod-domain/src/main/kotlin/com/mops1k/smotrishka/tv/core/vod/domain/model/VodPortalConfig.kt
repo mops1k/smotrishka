@@ -14,6 +14,10 @@ data class VodPortalConfig(
     val key: VodPortalKey,
 ) {
 
+    /** Идентичность подключения: адрес и отпечаток ключа для сравнения порталов. */
+    val identity: VodPortalIdentity
+        get() = VodPortalIdentity(url = url, keyFingerprint = portalKeyFingerprint(key.value))
+
     companion object {
 
         /**

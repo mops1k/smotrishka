@@ -143,6 +143,26 @@ class VodTitleViewModelTest {
     }
 
     @Test
+    fun `досмотренный фильм не предлагает продолжить`() {
+        val progress = FakeProgressPort().apply {
+            kotlinx.coroutines.runBlocking {
+                save(
+                    VodPlaybackProgress(
+                        titleId = movieId,
+                        positionMillis = 600_000,
+                        durationMillis = 600_000,
+                    ),
+                )
+            }
+        }
+        val vm = viewModel(movieId, details = movie, progress = progress)
+
+        val content = vm.state.value as VodTitleUiState.Content
+        assertThat(content.watchLabel).isEqualTo("Смотреть")
+        assertThat(content.progress?.isFinished).isTrue()
+    }
+
+    @Test
     fun `качества карточки попадают в состояние`() {
         val withVariants = VodTitleDetails(
             title = VodTitle(id = movieId, title = "Фильм"),

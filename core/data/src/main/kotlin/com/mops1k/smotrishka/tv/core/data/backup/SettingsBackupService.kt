@@ -1,5 +1,6 @@
 package com.mops1k.smotrishka.tv.core.data.backup
 
+import com.mops1k.smotrishka.tv.core.data.runCatchingCancellable
 import com.mops1k.smotrishka.tv.core.data.EpgGuideRepository
 import com.mops1k.smotrishka.tv.core.data.FavoritesStore
 import com.mops1k.smotrishka.tv.core.data.PlayerSettingsStore
@@ -13,6 +14,8 @@ import kotlinx.coroutines.flow.first
  *
  * Используется в сценарии переустановки (подпись APK не совпала) и для переноса настроек
  * на другое устройство. Любая ошибка возвращается результатом, а не исключением.
+ * Секция медиатеки восстанавливается первой: если портал не принял подключение, остальные
+ * настройки не применяются, а причина возвращается пользователю.
  *
  * @param sourceRepository активный источник;
  * @param playerSettingsStore настройки плеера;
@@ -35,7 +38,7 @@ class SettingsBackupService(
 ) {
 
     /** Собирает настройки и сериализует их в JSON. */
-    suspend fun createJson(): SettingsBackupResult = runCatching {
+    suspend fun createJson(): SettingsBackupResult = runCatchingCancellable {
         SettingsBackupResult.Success(codec.encode(collect()))
     }.getOrElse { error ->
         SettingsBackupResult.Failure(error.message ?: "Не удалось сохранить настройки")
@@ -52,9 +55,8 @@ class SettingsBackupService(
             is SettingsBackupReadResult.Success -> decoded.backup
         }
 
-        return runCatching {
+        return runCatchingCancellable {
             apply(backup)
-            SettingsImportResult.Success
         }.getOrElse { error ->
             SettingsImportResult.Failure(error.message ?: "Не удалось применить настройки")
         }
@@ -90,7 +92,14 @@ class SettingsBackupService(
         },
     )
 
-    private suspend fun apply(backup: SettingsBackup) {
+    private suspend fun apply(backup: SettingsBackup): SettingsImportResult {
+        // Портал медиатеки проверяется первым: без него не подменяем избранное и не сообщаем
+        // об успехе импорта, даже если остальные настройки применить было бы можно.
+        backup.vod?.let { vod ->
+            val result = vodBackup.restore(vod)
+            if (result is SettingsImportResult.Failure) return result
+        }
+
         SettingsBackupMapper.toSource(backup.source)?.let { source ->
             val name = backup.source?.name?.takeIf { it.isNotBlank() } ?: RESTORED_SOURCE_NAME
             sourceRepository.save(source, name)
@@ -116,10 +125,9 @@ class SettingsBackupService(
 
         favoritesStore.setChannels(backup.favorites.toSet())
 
-        backup.vod?.let { vod -> vodBackup.restore(vod) }
-
         updateSettingsStore.setIncludePrereleases(backup.update.includePrereleases)
         updateSettingsStore.setWifiOnly(backup.update.wifiOnly)
+        return SettingsImportResult.Success
     }
 
     private companion object {

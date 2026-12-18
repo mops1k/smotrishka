@@ -43,6 +43,7 @@ class XtreamClient(
             is Body.Http -> return XtreamAuthResult.HttpError(body.code)
             is Body.Network -> return XtreamAuthResult.NetworkError(body.reason)
             Body.Empty -> return XtreamAuthResult.Malformed("Пустой ответ сервера")
+            is Body.TooLarge -> return XtreamAuthResult.Malformed("Ответ сервера слишком большой")
             is Body.Text -> body.value
         }
 
@@ -87,6 +88,7 @@ class XtreamClient(
 
             is Body.Http -> XtreamResult.Failure("Сервер ответил кодом ${body.code}")
             is Body.Network -> XtreamResult.Failure("Нет связи с сервером: ${body.reason}")
+            is Body.TooLarge -> XtreamResult.Failure("Ответ сервера слишком большой")
             Body.Empty -> XtreamResult.Failure("Пустой ответ сервера")
         }
 
@@ -101,6 +103,7 @@ class XtreamClient(
 
             is Body.Http -> XtreamResult.Failure("Сервер ответил кодом ${body.code}")
             is Body.Network -> XtreamResult.Failure("Нет связи с сервером: ${body.reason}")
+            is Body.TooLarge -> XtreamResult.Failure("Ответ сервера слишком большой")
             Body.Empty -> XtreamResult.Failure("Пустой ответ сервера")
         }
 
@@ -140,6 +143,9 @@ class XtreamClient(
             is Body.Text -> parser.parse(text = body.value, baseUrl = url)
             is Body.Http -> M3uParseResult.Failure("Сервер ответил кодом ${body.code}")
             is Body.Network -> M3uParseResult.Failure("Нет связи с сервером: ${body.reason}")
+            is Body.TooLarge -> M3uParseResult.Failure(
+                "M3U-выдача провайдера слишком большая: допустимый размер ${limitLabel(body.maxBytes)}",
+            )
             Body.Empty -> M3uParseResult.Failure("Провайдер вернул пустой плейлист")
         }
     }
@@ -197,6 +203,7 @@ class XtreamClient(
             is HttpTextResult.HttpError -> Body.Http(result.code)
             is HttpTextResult.NetworkError -> Body.Network(result.reason)
             HttpTextResult.EmptyBody -> Body.Empty
+            is HttpTextResult.TooLarge -> Body.TooLarge(result.maxBytes)
         }
 
     private sealed interface Body {
@@ -204,5 +211,6 @@ class XtreamClient(
         data class Http(val code: Int) : Body
         data class Network(val reason: String) : Body
         data object Empty : Body
+        data class TooLarge(val maxBytes: Long) : Body
     }
 }

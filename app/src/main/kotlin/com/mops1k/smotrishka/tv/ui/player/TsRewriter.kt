@@ -13,6 +13,12 @@ object TsRewriter {
     /** Размер пакета MPEG-TS. */
     const val PACKET_SIZE = 188
 
+    /** Длина PES-заголовка только с PTS. */
+    private const val PES_HEADER_SIZE = 14
+
+    /** Длина PES-заголовка с PTS и DTS. */
+    private const val HEADER_WITH_DTS_SIZE = 19
+
     /**
      * Применяет сдвиг ко всем PES-заголовкам сегмента.
      *
@@ -74,12 +80,18 @@ object TsRewriter {
         if (adaptation) {
             payloadOffset += 1 + (bytes[position + 4].toInt() and 0xFF)
         }
-        if (payloadOffset + 14 > position + PACKET_SIZE) return
+        val hasDts = PesTimestamp.hasDts(bytes, payloadOffset)
+        val headerSize = if (hasDts) HEADER_WITH_DTS_SIZE else PES_HEADER_SIZE
+        if (payloadOffset + headerSize > position + PACKET_SIZE) return
 
-        val pts = PesTimestamp.read(bytes.copyOfRange(payloadOffset, payloadOffset + 14)) ?: return
-        val shifted = TsTimeline.apply(pts, offset)
-        val header = bytes.copyOfRange(payloadOffset, payloadOffset + 14)
-        PesTimestamp.write(header, shifted)
+        val header = bytes.copyOfRange(payloadOffset, payloadOffset + headerSize)
+        val pts = PesTimestamp.read(header) ?: return
+        val dts = if (hasDts) PesTimestamp.readDts(header) else null
+        // Без DTS нельзя сдвигать только PTS: это снова даст разрыв меток.
+        if (hasDts && dts == null) return
+        val shiftedPts = TsTimeline.apply(pts, offset)
+        val shiftedDts = dts?.let { TsTimeline.apply(it, offset) }
+        PesTimestamp.write(header, shiftedPts, shiftedDts)
         header.copyInto(bytes, payloadOffset)
     }
 }

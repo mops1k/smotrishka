@@ -61,6 +61,7 @@ import com.mops1k.smotrishka.tv.core.designsystem.theme.TvDimens
 import com.mops1k.smotrishka.tv.core.designsystem.theme.TvRadius
 import com.mops1k.smotrishka.tv.core.designsystem.theme.TvType
 import com.mops1k.smotrishka.tv.ui.common.TextFormat
+import com.mops1k.smotrishka.tv.core.model.StreamHeaders
 import com.mops1k.smotrishka.tv.ui.home.ChannelUi
 import com.mops1k.smotrishka.tv.ui.home.ProgrammeRowUi
 import com.mops1k.smotrishka.tv.ui.player.LivePreview
@@ -235,6 +236,7 @@ fun ChannelCard(
                 showLogo = showLogo,
                 livePreview = livePreview,
                 streamUrl = (previewChannel ?: channel).channel.streamUrl,
+                headers = (previewChannel ?: channel).channel.headers,
                 bufferSeconds = bufferSeconds,
                 compact = programmeOpen,
                 narrow = narrow,
@@ -277,6 +279,7 @@ fun ChannelCard(
                 showLogo = showLogo,
                 livePreview = livePreview,
                 streamUrl = (previewChannel ?: channel).channel.streamUrl,
+                headers = (previewChannel ?: channel).channel.headers,
                 bufferSeconds = bufferSeconds,
                 compact = programmeOpen,
                 narrow = narrow,
@@ -308,6 +311,7 @@ fun ChannelCard(
  * @param showLogo грузить ли картинку;
  * @param compact сжатый вариант разворота;
  * @param live идёт ли передача (плашка «Сейчас в эфире»).
+ * @param headers заголовки канала для превью.
  */
 @Composable
 private fun ChannelVisual(
@@ -316,6 +320,7 @@ private fun ChannelVisual(
     showLogo: Boolean,
     livePreview: Boolean,
     streamUrl: String,
+    headers: StreamHeaders?,
     bufferSeconds: Int,
     compact: Boolean,
     narrow: Boolean,
@@ -426,6 +431,7 @@ private fun ChannelVisual(
                 LivePreview(
                     url = streamUrl,
                     bufferSeconds = bufferSeconds,
+                    headers = headers,
                     modifier = Modifier.fillMaxSize(),
                     // Кадры пошли — можно показывать плашку «Сейчас в эфире».
                     onFramesReady = { framesReady = it },

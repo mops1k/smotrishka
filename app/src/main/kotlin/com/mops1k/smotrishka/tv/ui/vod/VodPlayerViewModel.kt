@@ -17,6 +17,8 @@ import com.mops1k.smotrishka.tv.core.vod.domain.usecase.LoadVodQualities
 import com.mops1k.smotrishka.tv.core.vod.domain.usecase.LoadVodTitleDetails
 import com.mops1k.smotrishka.tv.core.vod.domain.usecase.ObserveVodProgress
 import com.mops1k.smotrishka.tv.core.vod.domain.usecase.SaveVodPlaybackProgress
+import com.mops1k.smotrishka.tv.core.vod.domain.event.VodEpisodeCompleted
+import com.mops1k.smotrishka.tv.core.vod.domain.port.VodEventBus
 import com.mops1k.smotrishka.tv.core.vod.domain.usecase.StartVodPlayback
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
@@ -44,6 +46,7 @@ import javax.inject.Inject
  * @param saveVodPlaybackProgress сохранение позиции;
  * @param startVodPlayback отметка начала просмотра;
  * @param completeVodEpisode событие «серия закончилась»;
+ * @param eventBus шина событий: по `VodEpisodeCompleted` запускается отсчёт следующей серии;
  * @param settingsStore настройки буфера и качества.
  */
 @HiltViewModel
@@ -55,6 +58,7 @@ class VodPlayerViewModel @Inject constructor(
     private val saveVodPlaybackProgress: SaveVodPlaybackProgress,
     private val startVodPlayback: StartVodPlayback,
     private val completeVodEpisode: CompleteVodEpisode,
+    private val eventBus: VodEventBus,
     private val settingsStore: PlayerSettingsStore,
 ) : ViewModel() {
 
@@ -96,8 +100,20 @@ class VodPlayerViewModel @Inject constructor(
     /** Последняя позиция из плеера: переключение качества идёт с того же места. */
     private var lastPositionMillis: Long = 0L
 
+    /** Последняя известная длительность: нужна завершению просмотра и сбросу при смене серии. */
+    private var lastDurationMillis: Long? = null
+
     init {
         load()
+        // Завершение серии приходит доменным событием: по нему и только по нему запускаем
+        // отсчёт перед следующей серией, а не дублируем решение во ViewModel.
+        viewModelScope.launch {
+            eventBus.events.collect { event ->
+                if (event is VodEpisodeCompleted && event.titleId == titleId) {
+                    startCountdown()
+                }
+            }
+        }
     }
 
     /**
@@ -108,22 +124,42 @@ class VodPlayerViewModel @Inject constructor(
      */
     fun saveProgress(positionMillis: Long, durationMillis: Long?) {
         val content = _state.value as? VodPlayerUiState.Content ?: return
-        lastPositionMillis = positionMillis
+        rememberPosition(positionMillis, durationMillis)
         viewModelScope.launch {
-            saveVodPlaybackProgress(
-                titleId = titleId,
-                positionMillis = positionMillis,
-                durationMillis = durationMillis,
-                episodeId = content.episodeId,
-                episodeNumber = content.episodeNumber,
-            )
+            persistProgress(content, positionMillis, durationMillis)
         }
     }
 
-    /** Плеер дошёл до конца записи: запускаем отсчёт следующей серии или просто фиксируем конец. */
-    fun onPlaybackEnded() {
+    /**
+     * Сохраняет позицию и дожидается записи — для выхода из плеера.
+     *
+     * @param positionMillis текущая позиция;
+     * @param durationMillis длительность из плеера.
+     */
+    suspend fun saveProgressAndWait(positionMillis: Long, durationMillis: Long?) {
         val content = _state.value as? VodPlayerUiState.Content ?: return
-        saveProgress(positionMillis = content.startPositionMillis, durationMillis = null)
+        rememberPosition(positionMillis, durationMillis)
+        persistProgress(content, positionMillis, durationMillis)
+    }
+
+    /**
+     * Плеер дошёл до конца записи: сохраняем конец, а не старт, и переходим к следующей серии.
+     *
+     * @param positionMillis фактическая позиция в момент окончания;
+     * @param durationMillis длительность записи, если известна.
+     */
+    fun onPlaybackEnded(
+        positionMillis: Long = lastPositionMillis,
+        durationMillis: Long? = lastDurationMillis,
+    ) {
+        val content = _state.value as? VodPlayerUiState.Content ?: return
+        val knownDuration = durationMillis?.takeIf { it > 0L }
+            ?: lastDurationMillis?.takeIf { it > 0L }
+        val actualPosition = positionMillis.takeIf { it > 0L } ?: lastPositionMillis
+        val endPosition = maxOf(actualPosition, knownDuration ?: 0L)
+        // Если длительность неизвестна, конец записи всё равно должен считаться досмотром.
+        val endDuration = knownDuration ?: endPosition.takeIf { it > 0L }
+        saveProgress(positionMillis = endPosition, durationMillis = endDuration)
         val nextId = content.nextEpisodeId ?: return
         val nextNumber = content.nextEpisodeNumber ?: return
         viewModelScope.launch {
@@ -134,7 +170,25 @@ class VodPlayerViewModel @Inject constructor(
                 nextEpisodeId = nextId,
             )
         }
-        startCountdown()
+    }
+
+    private fun rememberPosition(positionMillis: Long, durationMillis: Long?) {
+        lastPositionMillis = positionMillis.coerceAtLeast(0L)
+        durationMillis?.takeIf { it > 0L }?.let { lastDurationMillis = it }
+    }
+
+    private suspend fun persistProgress(
+        content: VodPlayerUiState.Content,
+        positionMillis: Long,
+        durationMillis: Long?,
+    ) {
+        saveVodPlaybackProgress(
+            titleId = titleId,
+            positionMillis = positionMillis,
+            durationMillis = durationMillis,
+            episodeId = content.episodeId,
+            episodeNumber = content.episodeNumber,
+        )
     }
 
     /** Отменяет автопереход: пользователь нажал «Отмена» или «назад». */
@@ -161,7 +215,9 @@ class VodPlayerViewModel @Inject constructor(
         val loaded = details ?: return
         val previous = content.previousEpisodeId?.let { id -> loaded.episodes.firstOrNull { it.id == id } }
             ?: return
+        resetPlaybackPosition()
         emit(loaded, previous, positionMillis = 0L)
+        ensureQualities(previous)
     }
 
     /** Загружает карточку и запускает нужную серию. */
@@ -177,13 +233,14 @@ class VodPlayerViewModel @Inject constructor(
                     val episode = requestedEpisodeId?.let { result.value.episode(it) }
                         ?: saved?.episodeId?.let { result.value.episode(it) }
                         ?: result.value.firstEpisode
-                    // Выбранная в карточке серия стартует с начала; продолжение — с сохранённого
-                    // места, если это та же серия.
-                    val startAt = when {
-                        requestedEpisodeId == null -> saved?.positionMillis ?: 0L
-                        saved?.episodeId == requestedEpisodeId -> saved.positionMillis
-                        else -> 0L
+                    // Продолжаем только ту же недосмотренную серию (или фильм); новая серия и
+                    // досмотренная запись начинаются с начала, а не с чужой/конечной позиции.
+                    val resume = saved?.takeIf { progress ->
+                        progress.episodeId == episode?.id && !progress.isFinished
                     }
+                    val startAt = resume?.positionMillis ?: 0L
+                    lastPositionMillis = startAt
+                    lastDurationMillis = resume?.durationMillis
                     emit(result.value, episode, startAt)
                     ensureQualities(episode)
                     startVodPlayback(
@@ -225,14 +282,41 @@ class VodPlayerViewModel @Inject constructor(
     private fun ensureQualities(episode: VodEpisode?) {
         val current = _state.value as? VodPlayerUiState.Content ?: return
         if (current.qualities.isNotEmpty()) return
+        val target = episode?.id ?: titleId
         viewModelScope.launch {
-            val target = episode?.id ?: titleId
             when (val result = loadVodQualities(target)) {
-                is VodResult.Success -> updateContent { it.copy(qualities = result.value) }
+                is VodResult.Success -> rememberQualities(episode, result.value)
                 // Список не пришёл — запись играет, переключателя просто не будет.
                 is VodResult.Failure -> Unit
             }
         }
+    }
+
+    /**
+     * Сохраняет загруженные отдельно качества в карточке и текущем состоянии.
+     *
+     * Иначе выбор качества искал бы адрес в пустой карте карточки и возвращал «Авто».
+     * Если пользователь уже переключил серию, результат применяется только к своей серии.
+     *
+     * @param episode серия, для которой запрашивались качества, `null` — фильм;
+     * @param qualities загруженная карта качеств.
+     */
+    private fun rememberQualities(episode: VodEpisode?, qualities: Map<VodQuality, String>) {
+        val loaded = details ?: return
+        details = if (episode == null) {
+            loaded.copy(stream = loaded.stream?.copy(qualities = qualities))
+        } else {
+            loaded.copy(
+                episodes = loaded.episodes.map { item ->
+                    if (item.id == episode.id) item.copy(qualities = qualities) else item
+                },
+            )
+        }
+        val updated = details ?: return
+        val current = _state.value as? VodPlayerUiState.Content ?: return
+        if (current.episodeId != episode?.id) return
+        val url = updated.streamUrl(episode?.id, selectedQuality) ?: current.streamUrl
+        _state.value = current.copy(qualities = qualities, streamUrl = url)
     }
 
     /** Публикует состояние для конкретной серии. */
@@ -296,10 +380,18 @@ class VodPlayerViewModel @Inject constructor(
         val loaded = details ?: return
         val next = content.nextEpisodeId?.let { id -> loaded.episodes.firstOrNull { it.id == id } }
             ?: return
+        resetPlaybackPosition()
         emit(loaded, next, positionMillis = 0L)
+        ensureQualities(next)
         viewModelScope.launch {
             startVodPlayback(titleId = titleId, episodeId = next.id, episodeNumber = next.number)
         }
+    }
+
+    /** Сбрасывает позицию прошлой серии, чтобы новая начиналась с нуля. */
+    private fun resetPlaybackPosition() {
+        lastPositionMillis = 0L
+        lastDurationMillis = null
     }
 
     /** Точечно меняет текущее состояние содержимого. */

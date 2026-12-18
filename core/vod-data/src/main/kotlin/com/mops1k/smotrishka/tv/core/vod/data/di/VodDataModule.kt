@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.room.Room
 import com.mops1k.smotrishka.tv.core.data.SecretStore
 import com.mops1k.smotrishka.tv.core.data.backup.VodBackupPort
+import com.mops1k.smotrishka.tv.core.data.di.VodHttpClient
 import com.mops1k.smotrishka.tv.core.vod.data.backup.VodBackupAdapter
 import com.mops1k.smotrishka.tv.core.vod.data.event.InProcessVodEventBus
 import com.mops1k.smotrishka.tv.core.vod.data.portal.VPortalCatalogAdapter
@@ -76,7 +77,8 @@ object VodDataModule {
 
     @Provides
     @Singleton
-    fun vPortalClient(okHttpClient: OkHttpClient): VPortalClient = VPortalClient(okHttpClient)
+    fun vPortalClient(@VodHttpClient okHttpClient: OkHttpClient): VPortalClient =
+        VPortalClient(okHttpClient)
 
     @Provides
     @Singleton

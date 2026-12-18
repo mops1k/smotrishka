@@ -54,6 +54,8 @@ import java.io.File
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneOffset
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * TDD-спецификация главного экрана: разделы, категории, поиск, карточка и телепрограмма.
@@ -77,6 +79,10 @@ class HomeViewModelTest {
     private lateinit var importTracker: EpgImportTracker
     private lateinit var mainDispatcher: TestDispatcher
 
+    /** Задержка запросов Room для проверки гонок: по умолчанию выключена. */
+    @Volatile
+    private var queryGate: CountDownLatch? = null
+
     private val now: Instant = Instant.parse("2026-11-02T20:00:00Z")
 
     /** Созданные ViewModel: их скоупы гасим до resetMain, иначе корутины переживут тест. */
@@ -96,7 +102,10 @@ class HomeViewModelTest {
             SmotrishkaDatabase::class.java,
         )
             .allowMainThreadQueries()
-            .setQueryExecutor { it.run() }
+            .setQueryExecutor { command ->
+                queryGate?.await(5, TimeUnit.SECONDS)
+                command.run()
+            }
             .setTransactionExecutor { it.run() }
             .build()
         catalogStore = CatalogStore(database)
@@ -140,9 +149,12 @@ class HomeViewModelTest {
 
     private val searchRepository by lazy {
         SearchRepository(
-            catalogDao = database.catalogDao(),
-            epgDao = database.epgDao(),
-            searchDao = database.searchDao(),
+            catalogStore = catalogStore,
+            epgProvider = EpgProvider(
+                channelEpgStore = channelEpgStore(),
+                epgStore = epgStore,
+                settingsStore = settingsStore,
+            ),
         )
     }
 
@@ -611,6 +623,89 @@ class HomeViewModelTest {
             it is HomeUiState.Content && !it.programmeOpen
         } as HomeUiState.Content
         assertThat(content.schedule).isEmpty()
+    }
+
+    @Test
+    fun `возврат в ТВ после другого раздела восстанавливает категорию и список`() = runTest {
+        playlist()
+        val model = viewModel()
+        awaitContent(model, "экран загружен") { true }
+        model.selectCategory("кино")
+        val chosen = model.state.first {
+            it is HomeUiState.Content && it.selectedCategoryId == "кино"
+        } as HomeUiState.Content
+        assertThat(chosen.channels.map { it.channel.name }).containsExactly("Киноканал")
+
+        model.selectSection(HomeSection.FAVORITES)
+        awaitContent(model, "избранное открыто") {
+            it.section == HomeSection.FAVORITES
+        }
+        model.selectSection(HomeSection.TV)
+        advanceUntilIdle()
+
+        val restored = model.state.value as HomeUiState.Content
+        assertThat(restored.section).isEqualTo(HomeSection.TV)
+        assertThat(restored.selectedCategoryId).isEqualTo("кино")
+        assertThat(restored.channels.map { it.channel.name }).containsExactly("Киноканал")
+    }
+
+    @Test
+    fun `закрытие программы во время загрузки не открывает панель снова`() = runTest {
+        playlist()
+        guide(EpgChannel(id = "one", displayName = "Первый") to "Новости")
+        val model = viewModel()
+        awaitContent(model, "экран загружен") { true }
+        model.selectChannel(ChannelId("one"))
+        advanceUntilIdle()
+
+        queryGate = CountDownLatch(1)
+        model.openProgramme()
+        awaitScheduleStarted()
+        model.closeProgramme()
+        queryGate?.countDown()
+        queryGate = null
+        awaitScheduleFinished()
+
+        val content = model.state.value as HomeUiState.Content
+        assertThat(content.programmeOpen).isFalse()
+        assertThat(content.schedule).isEmpty()
+    }
+
+    @Test
+    fun `смена раздела во время загрузки программы не открывает панель`() = runTest {
+        playlist()
+        guide(EpgChannel(id = "one", displayName = "Первый") to "Новости")
+        val model = viewModel()
+        awaitContent(model, "экран загружен") { true }
+        model.selectChannel(ChannelId("one"))
+        advanceUntilIdle()
+
+        queryGate = CountDownLatch(1)
+        model.openProgramme()
+        awaitScheduleStarted()
+        model.selectSection(HomeSection.RECENT)
+        queryGate?.countDown()
+        queryGate = null
+        awaitScheduleFinished()
+
+        val content = model.state.value as HomeUiState.Content
+        assertThat(content.section).isEqualTo(HomeSection.RECENT)
+        assertThat(content.programmeOpen).isFalse()
+        assertThat(content.schedule).isEmpty()
+    }
+
+    /** Даёт корутине программы дойти до заблокированного запроса расписания. */
+    private suspend fun TestScope.awaitScheduleStarted() {
+        // Сначала прокручиваем виртуальные паузы DataStore, затем даём реальному потоку
+        // дойти до ворот Room: иначе корутина ещё стоит до запроса.
+        advanceUntilIdle()
+        withContext(Dispatchers.Default) { delay(100) }
+    }
+
+    /** Отпускает запрос и даёт продолжению корутины завершиться. */
+    private suspend fun TestScope.awaitScheduleFinished() {
+        withContext(Dispatchers.Default) { delay(100) }
+        advanceUntilIdle()
     }
 
     @Test

@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import com.mops1k.smotrishka.tv.core.data.runCatchingCancellable
 
 /**
  * Проверка обновлений и установка новой версии — одна на всё приложение.
@@ -79,7 +80,7 @@ class UpdateRepository @Inject constructor(
     init {
         // Самообновление убивает процесс раньше, чем приёмник статуса удалит APK:
         // файлы уже установленных версий чистим при следующем запуске приложения.
-        runCatching { cache.clearUpTo(installedApp.version()) }
+        runCatchingCancellable { cache.clearUpTo(installedApp.version()) }
             .onFailure { error -> Log.w(TAG, "очистка установленных APK не удалась", error) }
     }
 
@@ -91,7 +92,7 @@ class UpdateRepository @Inject constructor(
 
     /** Открывает системный экран «неизвестные источники» для приложения. */
     fun openInstallPermission() {
-        runCatching { installer.openInstallPermission() }
+        runCatchingCancellable { installer.openInstallPermission() }
             .onFailure { error -> Log.e(TAG, "open install permission failed", error) }
     }
 
@@ -102,7 +103,7 @@ class UpdateRepository @Inject constructor(
     fun checkOnStartup() {
         if (!startupChecked.compareAndSet(false, true)) return
         scope.launch {
-            runCatching { checkInternal(manual = false) }
+            runCatchingCancellable { checkInternal(manual = false) }
                 .onFailure { error -> Log.e(TAG, "startup check failed", error) }
         }
     }
@@ -110,7 +111,7 @@ class UpdateRepository @Inject constructor(
     /** Ручная проверка: сеть не ограничена, ошибки показываются. */
     fun checkNow() {
         scope.launch {
-            runCatching { checkInternal(manual = true) }
+            runCatchingCancellable { checkInternal(manual = true) }
                 .onFailure { error ->
                     Log.e(TAG, "manual check failed", error)
                     _state.value = UpdateState.Failed("Не удалось проверить обновления")
@@ -121,7 +122,7 @@ class UpdateRepository @Inject constructor(
     /** Ручная проверка со сбросом «не спрашивать об этой версии». */
     fun checkAgain() {
         scope.launch {
-            runCatching {
+            runCatchingCancellable {
                 settingsStore.clearDismissed()
                 checkInternal(manual = true)
             }.onFailure { error ->
@@ -136,7 +137,7 @@ class UpdateRepository @Inject constructor(
         val available = _state.value as? UpdateState.Available ?: return
         val version = available.release.version.toString()
         scope.launch {
-            runCatching { settingsStore.dismiss(version) }
+            runCatchingCancellable { settingsStore.dismiss(version) }
                 .onSuccess { _state.value = available.copy(dismissed = true) }
                 .onFailure { error -> Log.e(TAG, "dismiss failed", error) }
         }
@@ -149,7 +150,7 @@ class UpdateRepository @Inject constructor(
      */
     fun setIncludePrereleases(value: Boolean) {
         scope.launch {
-            runCatching { settingsStore.setIncludePrereleases(value) }
+            runCatchingCancellable { settingsStore.setIncludePrereleases(value) }
                 .onFailure { error -> Log.e(TAG, "prereleases save failed", error) }
         }
     }
@@ -161,7 +162,7 @@ class UpdateRepository @Inject constructor(
      */
     fun setWifiOnly(value: Boolean) {
         scope.launch {
-            runCatching { settingsStore.setWifiOnly(value) }
+            runCatchingCancellable { settingsStore.setWifiOnly(value) }
                 .onFailure { error -> Log.e(TAG, "wifi only save failed", error) }
         }
     }
@@ -173,7 +174,7 @@ class UpdateRepository @Inject constructor(
      */
     fun downloadAndInstall(forceMobile: Boolean = false) {
         scope.launch {
-            runCatching { downloadInternal(forceMobile) }
+            runCatchingCancellable { downloadInternal(forceMobile) }
                 .onFailure { error ->
                     Log.e(TAG, "download and install failed", error)
                     _state.value = UpdateState.Failed("Не удалось скачать обновление")
@@ -189,7 +190,7 @@ class UpdateRepository @Inject constructor(
     fun saveDownloadedApk(uri: Uri) {
         val file = (_state.value as? UpdateState.NeedsReinstall)?.apkFile ?: return
         scope.launch {
-            runCatching {
+            runCatchingCancellable {
                 val output = context.contentResolver.openOutputStream(uri)
                     ?: error("Не удалось открыть файл")
                 output.use { stream -> file.inputStream().use { input -> input.copyTo(stream) } }

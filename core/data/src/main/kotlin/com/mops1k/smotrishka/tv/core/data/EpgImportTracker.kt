@@ -25,7 +25,7 @@ class EpgImportTracker @Inject constructor(
      * @param now текущий момент.
      */
     suspend fun start(source: String, now: Long) {
-        android.util.Log.d("SmotrishkaSync", "epg import: начат $source")
+        android.util.Log.d("SmotrishkaSync", "epg import: начат ${RedactedUrl.of(source)}")
         dao.upsert(
             EpgImportEntity(
                 source = source,
@@ -63,7 +63,7 @@ class EpgImportTracker @Inject constructor(
      * @param source адрес гида.
      */
     suspend fun finish(source: String) {
-        android.util.Log.d("SmotrishkaSync", "epg import: завершён $source")
+        android.util.Log.d("SmotrishkaSync", "epg import: завершён ${RedactedUrl.of(source)}")
         dao.delete(source)
     }
 
@@ -75,7 +75,7 @@ class EpgImportTracker @Inject constructor(
      */
     suspend fun interrupted(source: String, now: Long) {
         val current = dao.bySource(source) ?: return
-        android.util.Log.d("SmotrishkaSync", "epg import: прерван $source")
+        android.util.Log.d("SmotrishkaSync", "epg import: прерван ${RedactedUrl.of(source)}")
         dao.upsert(current.copy(running = false, updatedAt = now))
     }
 
@@ -100,7 +100,7 @@ class EpgImportTracker @Inject constructor(
     suspend fun discard(source: String) {
         if (dao.bySource(source) != null) {
             dao.delete(source)
-            android.util.Log.d("SmotrishkaSync", "epg import: убрана ненужная запись $source")
+            android.util.Log.d("SmotrishkaSync", "epg import: убрана ненужная запись ${RedactedUrl.of(source)}")
         }
     }
 

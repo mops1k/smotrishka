@@ -47,5 +47,7 @@ class PlaylistSourceLoader(
             is HttpTextResult.HttpError -> M3uParseResult.Failure("Источник ответил кодом ${response.code}")
             is HttpTextResult.NetworkError -> M3uParseResult.Failure("Нет связи с источником: проверьте сеть")
             HttpTextResult.EmptyBody -> M3uParseResult.Failure("Источник вернул пустой плейлист")
+            is HttpTextResult.TooLarge ->
+                M3uParseResult.Failure("Плейлист слишком большой: допустимый размер ${limitLabel(response.maxBytes)}")
         }
 }

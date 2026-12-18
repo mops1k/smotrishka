@@ -23,7 +23,7 @@ class VPortalSearchAdapter(private val client: VPortalClient) : VodSearchPort {
             FIELD_OFFSET to offset,
         )
         return when (val response = client.post(config.url.value, config.key.value, payload)) {
-            is VodResult.Success -> VodResult.Success(response.value.toTitles())
+            is VodResult.Success -> mapVodResponse { response.value.toTitles() }
             is VodResult.Failure -> response
         }
     }

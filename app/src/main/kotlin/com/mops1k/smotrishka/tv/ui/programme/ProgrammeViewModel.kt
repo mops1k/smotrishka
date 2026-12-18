@@ -16,6 +16,7 @@ import kotlinx.coroutines.launch
 import java.time.Clock
 import java.time.temporal.ChronoUnit
 import javax.inject.Inject
+import com.mops1k.smotrishka.tv.core.data.runCatchingCancellable
 
 /**
  * Экран программы канала: что было, что идёт и что будет.
@@ -55,9 +56,9 @@ class ProgrammeViewModel @Inject constructor(
         viewModelScope.launch { _state.value = buildState() }
     }
 
-    private suspend fun buildState(): ProgrammeUiState = runCatching {
+    private suspend fun buildState(): ProgrammeUiState = runCatchingCancellable {
         val channel = catalogStore.playlist().channels.firstOrNull { it.id == ChannelId(channelId) }
-            ?: return@runCatching ProgrammeUiState.Error("Канал не найден в плейлисте")
+            ?: return@runCatchingCancellable ProgrammeUiState.Error("Канал не найден в плейлисте")
 
         val now = clock.instant()
         val depthHours = settingsStore.archiveDepthHours.first()
@@ -73,7 +74,7 @@ class ProgrammeViewModel @Inject constructor(
         // Связь канала с гидом и его передачи разрешает один вход провайдера: отдельный
         // предварительный epgId не нужен, пустой список и есть отсутствие программы.
         if (programmes.isEmpty()) {
-            return@runCatching ProgrammeUiState.Error("Для этого канала нет программы передач")
+            return@runCatchingCancellable ProgrammeUiState.Error("Для этого канала нет программы передач")
         }
 
         ProgrammeUiState.Content(

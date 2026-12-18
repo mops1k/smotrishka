@@ -5,7 +5,7 @@ import com.mops1k.smotrishka.tv.core.model.Programme
 import java.io.InputStream
 import java.io.StringReader
 import java.time.Instant
-import java.time.format.DateTimeFormatter
+import java.time.ZoneId
 import javax.xml.parsers.SAXParserFactory
 import org.xml.sax.Attributes
 import org.xml.sax.InputSource
@@ -18,10 +18,12 @@ import org.xml.sax.helpers.DefaultHandler
  * нельзя — приложение падает по `OutOfMemoryError`. Здесь обработчик копит передачи до
  * [batchSize] и отдаёт пачку вызывающему коду, который сразу пишет её в базу.
  *
- * @param batchSize сколько передач накапливать перед выдачей.
+ * @param batchSize сколько передач накапливать перед выдачей;
+ * @param zoneId пояс для времени без явного смещения; по умолчанию — пояс устройства.
  */
 class XmltvStreamParser(
     private val batchSize: Int = DEFAULT_BATCH_SIZE,
+    private val zoneId: ZoneId = ZoneId.systemDefault(),
 ) {
 
     /**
@@ -35,7 +37,7 @@ class XmltvStreamParser(
         input: InputStream,
         onBatch: (programmes: List<Programme>, channels: List<EpgChannel>) -> Unit,
     ): Int {
-        val handler = StreamingHandler(batchSize = batchSize, onBatch = onBatch)
+        val handler = StreamingHandler(batchSize = batchSize, zoneId = zoneId, onBatch = onBatch)
         return try {
             val factory = SAXParserFactory.newInstance().apply { isNamespaceAware = false }
             XmltvSecurity.apply(factory)
@@ -75,6 +77,7 @@ class XmltvStreamException(message: String, cause: Throwable? = null) : Exceptio
  */
 private class StreamingHandler(
     private val batchSize: Int,
+    private val zoneId: ZoneId,
     private val onBatch: (List<Programme>, List<EpgChannel>) -> Unit,
 ) : DefaultHandler() {
 
@@ -112,8 +115,8 @@ private class StreamingHandler(
 
             "programme" -> {
                 programmeChannelId = attributes?.getValue("channel")
-                start = parseTime(attributes?.getValue("start"))
-                stop = parseTime(attributes?.getValue("stop"))
+                start = XmltvTime.parse(attributes?.getValue("start"), zoneId)
+                stop = XmltvTime.parse(attributes?.getValue("stop"), zoneId)
                 title = null
                 subTitle = null
                 description = null
@@ -196,39 +199,6 @@ private class StreamingHandler(
         pendingChannels.clear()
         channels.clear()
         onBatch(batch, channelBatch)
-    }
-
-    private fun parseTime(value: String?): Instant? {
-        if (value.isNullOrBlank()) return null
-        val trimmed = value.trim()
-        val cleaned = trimmed.substringBefore(' ')
-        return try {
-            if (cleaned.length >= 14 && cleaned[8].isDigit()) {
-                val builder = StringBuilder(cleaned.substring(0, 14))
-                val offset = cleaned.substring(14).trim()
-                val normalized = builder
-                    .insert(4, '-').insert(7, '-')
-                    .insert(10, 'T').insert(13, ':').insert(16, ':').toString()
-                val zone = if (offset.length >= 5) {
-                    java.time.ZoneOffset.of(
-                        if (offset.startsWith("+") || offset.startsWith("-")) offset.take(6) else "+0000",
-                    )
-                } else if (offset.length == 1) {
-                    java.time.ZoneOffset.UTC
-                } else if (trimmed.length > 14) {
-                    java.time.ZoneOffset.UTC
-                } else {
-                    java.time.ZoneOffset.UTC
-                }
-                Instant.from(DateTimeFormatter.ISO_LOCAL_DATE_TIME.parse(normalized).let {
-                    java.time.LocalDateTime.from(it).toInstant(zone)
-                })
-            } else {
-                Instant.parse(cleaned)
-            }
-        } catch (e: Exception) {
-            null
-        }
     }
 }
 

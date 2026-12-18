@@ -40,6 +40,7 @@ import java.time.Clock
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import javax.inject.Inject
+import com.mops1k.smotrishka.tv.core.data.runCatchingCancellable
 
 /**
  * Главный экран: разделы «Телеканалы», «Избранное», «Недавние», категории, список каналов,
@@ -57,7 +58,7 @@ import javax.inject.Inject
  * @param syncStatusStore время последней синхронизации;
  * @param clock текущее время (подменяется в тестах);
  * @param epgUpdater фоновая догрузка программы передач;
- * @param searchRepository полнотекстовый поиск по каталогу и передачам;
+ * @param searchRepository поиск по каталогу и текущим передачам;
  * @param importTracker учёт идущих импортов гида.
  */
 @HiltViewModel
@@ -136,6 +137,9 @@ class HomeViewModel @Inject constructor(
 
     /** Развёрнута ли телепрограмма в карточке. */
     private var programmeOpen: Boolean = false
+
+    /** Загрузка расписания развёрнутой программы: закрытие или смена раздела её отменяют. */
+    private var programmeJob: Job? = null
 
     // Сколько каналов было при последнем сопоставлении с гидом: сопоставление — самая
     // дорогая часть старта (сотни миллисекунд, на приставке до 4 с), и без кеша она
@@ -227,9 +231,9 @@ class HomeViewModel @Inject constructor(
                 .collect { refresh(force = true) }
         }
         viewModelScope.launch {
-            favorites = runCatching { favoritesStore.channels.first() }.getOrDefault(favorites)
-            unstable = runCatching { settingsStore.unstableChannels.first() }.getOrDefault(emptySet())
-            archiveVerified = runCatching { settingsStore.archiveVerified.first() }.getOrDefault(emptySet())
+            favorites = runCatchingCancellable { favoritesStore.channels.first() }.getOrDefault(favorites)
+            unstable = runCatchingCancellable { settingsStore.unstableChannels.first() }.getOrDefault(emptySet())
+            archiveVerified = runCatchingCancellable { settingsStore.archiveVerified.first() }.getOrDefault(emptySet())
             launch {
                 settingsStore.archiveVerified.collect { verified ->
                     archiveVerified = verified
@@ -291,13 +295,15 @@ class HomeViewModel @Inject constructor(
         section = newSection
         selectedCategoryId = if (newSection == HomeSection.TV) lastTvCategoryId else null
         programmeOpen = false
+        programmeJob?.cancel()
+        programmeJob = null
         val restoredCategory = selectedCategoryId
         viewModelScope.launch { settingsStore.setLastCategory(restoredCategory) }
         val current = _state.value
         if (current is HomeUiState.Content && allChannels.isNotEmpty()) {
             _state.value = current.copy(
                 section = section,
-                selectedCategoryId = null,
+                selectedCategoryId = restoredCategory,
                 channels = visibleChannels(),
                 programmeOpen = false,
                 schedule = emptyList(),
@@ -308,7 +314,7 @@ class HomeViewModel @Inject constructor(
         // Каталог ещё не в памяти — сначала быстрый срез без гида,
         // гид догружаем следом: иначе выбор категории ждал полную пересборку.
         viewModelScope.launch {
-            runCatching { buildState(withEpg = false) }.onSuccess { _state.value = it }
+            runCatchingCancellable { buildState(withEpg = false) }.onSuccess { _state.value = it }
             _state.value = buildWithEpgRetry()
             publishWatchNext()
         }
@@ -372,7 +378,7 @@ class HomeViewModel @Inject constructor(
         // Каталог ещё не в памяти: показываем срез без гида, гид догружаем следом, чтобы
         // переключение категории не ждало сопоставления и выборки передач.
         viewModelScope.launch {
-            runCatching { buildState(withEpg = false) }.onSuccess { _state.value = it }
+            runCatchingCancellable { buildState(withEpg = false) }.onSuccess { _state.value = it }
             _state.value = buildState()
             publishWatchNext()
         }
@@ -407,7 +413,7 @@ class HomeViewModel @Inject constructor(
     fun setQuery(value: String) {
         query = value
         refreshVisible()
-        // Один индекс на каналы, категории и передачи: тот же запрос уходит в FTS.
+        // Поиск идёт по каталогу и текущим передачам; момент фиксируем по часам модели.
         searchJob?.cancel()
         searchJob = viewModelScope.launch {
             delay(SEARCH_DEBOUNCE_MS)
@@ -415,9 +421,8 @@ class HomeViewModel @Inject constructor(
                 _searchResults.value = emptyList()
                 return@launch
             }
-            runCatching {
-                searchRepository.ensureIndexed()
-                searchRepository.search(value)
+            runCatchingCancellable {
+                searchRepository.search(value, clock.instant().toEpochMilli())
             }.onSuccess { _searchResults.value = it }
                 .onFailure { _searchResults.value = emptyList() }
         }
@@ -459,18 +464,27 @@ class HomeViewModel @Inject constructor(
     fun openProgramme() {
         val current = _state.value as? HomeUiState.Content ?: return
         val channel = current.previewChannel?.channel ?: return
+        val openedSection = section
         programmeOpen = true
-        viewModelScope.launch {
+        programmeJob?.cancel()
+        programmeJob = viewModelScope.launch {
             val schedule = scheduleFor(channel)
-            val fresh = _state.value
-            if (fresh is HomeUiState.Content) {
-                _state.value = fresh.copy(programmeOpen = true, schedule = schedule)
+            val fresh = _state.value as? HomeUiState.Content ?: return@launch
+            // Пока расписание читалось, программу могли свернуть или сменить раздел/канал:
+            // в этом случае устаревший результат не должен открывать панель заново.
+            if (!programmeOpen || fresh.section != openedSection ||
+                fresh.previewChannel?.channel?.id != channel.id
+            ) {
+                return@launch
             }
+            _state.value = fresh.copy(programmeOpen = true, schedule = schedule)
         }
     }
 
     /** Сворачивает телепрограмму: карточка возвращается в обычный вид. */
     fun closeProgramme() {
+        programmeJob?.cancel()
+        programmeJob = null
         programmeOpen = false
         val current = _state.value
         if (current is HomeUiState.Content) {
@@ -669,7 +683,7 @@ class HomeViewModel @Inject constructor(
                 // Данные обновились (в том числе гид): связи каналов с гидом пересобираем,
                 // иначе после импорта нового гида список показывает «Программы нет»,
                 // хотя окно программы находит передачи свежим сопоставлением.
-                runCatching { channelEpgStore.rebuild(catalogStore.playlist().channels) }
+                runCatchingCancellable { channelEpgStore.rebuild(catalogStore.playlist().channels) }
             }
 
             shownSyncAt = syncAt
@@ -678,7 +692,7 @@ class HomeViewModel @Inject constructor(
                 // Быстрый проход: только каталог из базы, без гида — список появляется сразу,
                 // а передачи подставляются следующим проходом. Раньше экран ждал сопоставление
                 // с гидом и выборку передач, и это занимало секунды.
-                runCatching { buildState(withEpg = false) }
+                runCatchingCancellable { buildState(withEpg = false) }
                     .onSuccess { fast -> _state.value = fast }
             }
             // Полный проход с повторами: если гид не прочитался сразу, экран не должен
@@ -696,11 +710,11 @@ class HomeViewModel @Inject constructor(
      * (замечание Александра 09.11.2026).
      */
     private suspend fun followLastWatched(): Boolean {
-        val lastWatched = runCatching { recentChannels.channels.first().firstOrNull() }.getOrNull()
+        val lastWatched = runCatchingCancellable { recentChannels.channels.first().firstOrNull() }.getOrNull()
             ?: return false
         val channelId = ChannelId(lastWatched)
         val categoryId = allChannels.firstOrNull { it.channel.id == channelId }?.channel?.categoryId
-            ?: runCatching {
+            ?: runCatchingCancellable {
                 catalogStore.playlist().channels
                     .firstOrNull { it.id == channelId }?.categoryId
             }.getOrNull()
@@ -773,7 +787,7 @@ class HomeViewModel @Inject constructor(
                 return@launch
             }
             delay(WATCH_NEXT_DEBOUNCE_MS)
-            runCatching { watchNextSync.publish(cards) }
+            runCatchingCancellable { watchNextSync.publish(cards) }
                 .onFailure { error ->
                     android.util.Log.w(LOGTAG, "лента «Сейчас идёт» не опубликована", error)
                 }
@@ -782,7 +796,7 @@ class HomeViewModel @Inject constructor(
 
     /** Убирает канал ленты из лаунчера: показывать нечего или лента выключена. */
     private suspend fun clearWatchNext() {
-        runCatching { watchNextSync.clear() }
+        runCatchingCancellable { watchNextSync.clear() }
             .onFailure { error ->
                 android.util.Log.w(LOGTAG, "лента «Сейчас идёт» не удалена", error)
             }
@@ -937,7 +951,7 @@ class HomeViewModel @Inject constructor(
         // связи, кэширует выбор и собирает иконки в одном месте для всех экранов
         // (правило Александра 09.11.2026).
         val links = withContext(Dispatchers.Default) {
-            runCatching {
+            runCatchingCancellable {
                 withTimeoutOrNull(EPG_READ_TIMEOUT_MS) {
                     epgProvider.links(playlist.channels, now)
                 }
@@ -946,7 +960,7 @@ class HomeViewModel @Inject constructor(
         mark("связи с гидом ${links.size}")
         // У каталога провайдера часто нет адресов логотипов, а в гиде они есть.
         val icons = withContext(Dispatchers.Default) {
-            runCatching { epgProvider.logos(playlist.channels, links) }.getOrDefault(emptyMap())
+            runCatchingCancellable { epgProvider.logos(playlist.channels, links) }.getOrDefault(emptyMap())
         }
         android.util.Log.d(
             "SmotrishkaHome",

@@ -69,4 +69,20 @@ class UpdateSchedulerTest {
 
         assertThat(infos).hasSize(1)
     }
+
+    @Test
+    fun `ручное обновление отменяет отложенные разовые задачи`() {
+        scheduler.schedulePeriodic()
+        scheduler.syncNow()
+        scheduler.scheduleGuideRefresh(delayMillis = 60_000)
+
+        scheduler.cancelPendingRefresh()
+
+        val oneShot = workManager.getWorkInfosForUniqueWork(UpdateScheduler.ONE_SHOT_NAME).get()
+        val guide = workManager.getWorkInfosForUniqueWork(UpdateScheduler.GUIDE_REFRESH_NAME).get()
+        val periodic = workManager.getWorkInfosForUniqueWork(UpdateScheduler.PERIODIC_NAME).get()
+        assertThat(oneShot.map { it.state }).containsExactly(WorkInfo.State.CANCELLED)
+        assertThat(guide.map { it.state }).containsExactly(WorkInfo.State.CANCELLED)
+        assertThat(periodic.map { it.state }).containsExactly(WorkInfo.State.ENQUEUED)
+    }
 }

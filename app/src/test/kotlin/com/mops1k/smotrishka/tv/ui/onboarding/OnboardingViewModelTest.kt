@@ -6,7 +6,13 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.room.Room
+import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import androidx.work.Configuration
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import androidx.work.testing.SynchronousExecutor
+import androidx.work.testing.WorkManagerTestInitHelper
 import com.google.common.truth.Truth.assertThat
 import com.mops1k.smotrishka.tv.core.data.AesGcmSecretCipher
 import com.mops1k.smotrishka.tv.core.data.CatalogStore
@@ -24,7 +30,9 @@ import com.mops1k.smotrishka.tv.core.data.SecretStore
 import com.mops1k.smotrishka.tv.core.data.SmotrishkaDatabase
 import com.mops1k.smotrishka.tv.core.data.PlayerSettingsStore
 import com.mops1k.smotrishka.tv.core.data.SourceRepository
+import com.mops1k.smotrishka.tv.core.data.UpdateScheduler
 import com.mops1k.smotrishka.tv.core.data.backup.SettingsBackupService
+import com.mops1k.smotrishka.tv.ui.common.DocumentFileIo
 import com.mops1k.smotrishka.tv.core.data.update.UpdateSettingsStore
 import com.mops1k.smotrishka.tv.core.model.PlaylistSource
 import com.mops1k.smotrishka.tv.core.playlist.M3uParseResult
@@ -76,6 +84,8 @@ class OnboardingViewModelTest {
     private lateinit var sourceRepository: SourceRepository
     private lateinit var updater: CatalogUpdater
     private lateinit var backupService: SettingsBackupService
+    private lateinit var scheduler: UpdateScheduler
+    private lateinit var workManager: WorkManager
     private lateinit var scope: CoroutineScope
 
     /** Созданные ViewModel: их скоупы гасим до resetMain, иначе корутины переживут тест. */
@@ -87,6 +97,13 @@ class OnboardingViewModelTest {
         Dispatchers.setMain(UnconfinedTestDispatcher())
         server = MockWebServer()
         server.start()
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        WorkManagerTestInitHelper.initializeTestWorkManager(
+            context,
+            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
+        )
+        workManager = WorkManager.getInstance(context)
+        scheduler = UpdateScheduler(workManager)
 
         database = Room.inMemoryDatabaseBuilder(
             ApplicationProvider.getApplicationContext(),
@@ -148,7 +165,9 @@ class OnboardingViewModelTest {
         updater,
         EpgUpdater(updater),
         backupService,
-        ApplicationProvider.getApplicationContext(),
+        DocumentFileIo(ApplicationProvider.getApplicationContext(), Dispatchers.IO),
+        scheduler,
+        Dispatchers.IO,
     ).also { viewModels += it }
 
     @Test
@@ -204,6 +223,29 @@ class OnboardingViewModelTest {
 
         model.state.first { it is OnboardingUiState.Success }
         assertThat(sourceRepository.active()).isInstanceOf(PlaylistSource.M3uUrl::class.java)
+    }
+
+    @Test
+    fun `онбординг отменяет ранее поставленный фоновый syncNow`() = runTest {
+        val base = server.url("/").toString().trimEnd('/')
+        scheduler.syncNow()
+        assertThat(
+            workManager.getWorkInfosForUniqueWork(UpdateScheduler.ONE_SHOT_NAME).get(),
+        ).hasSize(1)
+        server.enqueue(
+            MockResponse().setBody(
+                "#EXTM3U\n#EXTINF:-1,Первый\n$base/one.m3u8\n",
+            ),
+        )
+
+        val model = viewModel()
+        model.submit(PlaylistSource.M3uUrl(url = "$base/list.m3u"))
+        model.state.first { it is OnboardingUiState.Success }
+
+        val states = workManager.getWorkInfosForUniqueWork(UpdateScheduler.ONE_SHOT_NAME)
+            .get()
+            .map { it.state }
+        assertThat(states).containsExactly(WorkInfo.State.CANCELLED)
     }
 
     @Test

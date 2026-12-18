@@ -15,6 +15,10 @@ interface VodProgressDao {
     @Query("SELECT * FROM vod_progress ORDER BY updatedAtMillis DESC")
     fun observeAll(): Flow<List<VodProgressEntity>>
 
+    /** Позиция карточки одним снимком. */
+    @Query("SELECT * FROM vod_progress WHERE titleId = :titleId LIMIT 1")
+    suspend fun getByTitleId(titleId: Int): VodProgressEntity?
+
     /** Добавляет или обновляет позицию карточки. */
     @Upsert
     suspend fun upsert(entity: VodProgressEntity)

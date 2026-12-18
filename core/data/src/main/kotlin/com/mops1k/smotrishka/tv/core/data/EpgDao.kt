@@ -35,23 +35,13 @@ interface EpgDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertProgrammes(programmes: List<ProgrammeEntity>)
 
-    /** Вставляет только те передачи, которых ещё нет (ключ — канал и время начала). */
-    @Insert(onConflict = OnConflictStrategy.IGNORE)
-    suspend fun insertProgrammesMissing(programmes: List<ProgrammeEntity>)
-
     /**
-     * Дописывает описание уже загруженной передаче, не трогая название и время.
+     * Вставляет только те передачи, которых ещё нет (ключ — канал и время начала).
      *
-     * Провайдерский гид перезаписывать нельзя, но описание из общего гида должно доехать:
-     * раньше строка не обновлялась вообще и описание терялось (замечание Александра
-     * 09.11.2026).
+     * @return идентификаторы вставленных строк; для пропущенных конфликтом — `-1`.
      */
-    @Query(
-        "UPDATE programmes SET description = :description " +
-            "WHERE channelId = :channelId AND startAt = :startAt " +
-            "AND (description IS NULL OR description = '')",
-    )
-    suspend fun fillDescription(channelId: String, startAt: Long, description: String)
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertProgrammesMissing(programmes: List<ProgrammeEntity>): List<Long>
 
     /** Наблюдение за числом передач: меняется, когда гид дописывается в базу. */
     @Query("SELECT COUNT(*) FROM programmes")
@@ -178,6 +168,60 @@ interface EpgDao {
 
     @Query("DELETE FROM epg_channels")
     suspend fun deleteChannels()
+
+    /**
+     * Удаляет передачи указанного владельца.
+     *
+     * Нужно для полной замены провайдерского гида в не-потоковом пути: пользовательские
+     * дополнения при этом остаются в базе.
+     */
+    @Query("DELETE FROM programmes WHERE owner = :owner")
+    suspend fun deleteProgrammesByOwner(owner: String): Int
+
+    /**
+     * Удаляет устаревшие передачи провайдера в окне импорта.
+     *
+     * Записи новой загрузки помечены токеном [token]; всё, что осталось от прошлых
+     * проходов и не обновилось, удаляется. Пользовательские строки не трогаются.
+     */
+    @Query(
+        "DELETE FROM programmes WHERE owner = :owner AND importToken != :token " +
+            "AND startAt >= :fromAt AND startAt <= :toAt",
+    )
+    suspend fun deleteStaleProviderProgrammes(
+        owner: String,
+        token: String,
+        fromAt: Long,
+        toAt: Long,
+    ): Int
+
+    /** Удаляет каналы гида, у которых не осталось ни одной передачи. */
+    @Query("DELETE FROM epg_channels WHERE id NOT IN (SELECT DISTINCT channelId FROM programmes)")
+    suspend fun deleteOrphanChannels(): Int
+
+    /** Складывает описания пачки во временную таблицу для пакетного дозаполнения. */
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertDescriptionDrafts(drafts: List<ProgrammeDescriptionDraft>)
+
+    /**
+     * Дозаполняет пустые описания из черновиков одним запросом.
+     *
+     * Название, время и непустое описание существующей передачи не меняются.
+     */
+    @Query(
+        "UPDATE programmes SET description = (" +
+            "SELECT drafts.description FROM programme_description_drafts drafts " +
+            "WHERE drafts.channelId = programmes.channelId AND drafts.startAt = programmes.startAt" +
+            ") WHERE (description IS NULL OR description = '') AND EXISTS (" +
+            "SELECT 1 FROM programme_description_drafts drafts " +
+            "WHERE drafts.channelId = programmes.channelId AND drafts.startAt = programmes.startAt" +
+            ")",
+    )
+    suspend fun fillDescriptionsFromDrafts(): Int
+
+    /** Очищает таблицу черновиков после пакетного дозаполнения. */
+    @Query("DELETE FROM programme_description_drafts")
+    suspend fun clearDescriptionDrafts()
 
     /** Удаляет передачи, вышедшие за окно хранения. */
     @Query("DELETE FROM programmes WHERE startAt < :fromAt OR startAt > :toAt")

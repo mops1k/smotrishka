@@ -55,6 +55,10 @@ class IedemPlaylistLoader(
             HttpTextResult.EmptyBody -> M3uParseResult.Failure(
                 "iedem.tv вернул пустой список каналов — проверьте код",
             )
+
+            is HttpTextResult.TooLarge -> M3uParseResult.Failure(
+                "Список каналов iedem.tv слишком большой: допустимый размер ${limitLabel(response.maxBytes)}",
+            )
         }
     }
 

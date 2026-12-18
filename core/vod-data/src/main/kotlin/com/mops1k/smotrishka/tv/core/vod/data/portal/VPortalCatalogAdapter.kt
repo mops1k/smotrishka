@@ -33,7 +33,7 @@ class VPortalCatalogAdapter(
             limit = limit,
         )
         return when (val response = client.post(config.url.value, config.key.value, payload)) {
-            is VodResult.Success -> VodResult.Success(response.value.toCatalogPage())
+            is VodResult.Success -> mapVodResponse { response.value.toCatalogPage() }
             is VodResult.Failure -> response
         }
     }

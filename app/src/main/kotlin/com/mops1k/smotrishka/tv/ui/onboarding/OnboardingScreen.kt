@@ -42,6 +42,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -86,6 +87,7 @@ import com.mops1k.smotrishka.tv.core.designsystem.theme.TvRadius
 import com.mops1k.smotrishka.tv.core.designsystem.theme.TvType
 import com.mops1k.smotrishka.tv.core.model.PlaylistSource
 import kotlinx.coroutines.launch
+import com.mops1k.smotrishka.tv.core.data.runCatchingCancellable
 
 /**
  * Экран подключения источника: один экран на все способы ввода.
@@ -108,24 +110,28 @@ fun OnboardingScreen(
     val state by viewModel.state.collectAsStateWithLifecycle()
     val initial by viewModel.initial.collectAsStateWithLifecycle()
 
-    var sourceType by remember { mutableStateOf(SourceType.M3U_URL) }
-    var m3uUrl by remember { mutableStateOf("") }
-    var server by remember { mutableStateOf("") }
-    var username by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var code by remember { mutableStateOf("") }
-    var passwordVisible by remember { mutableStateOf(false) }
+    // Введённые данные переживают пересоздание экрана (поворот, смена конфигурации).
+    var sourceType by rememberSaveable { mutableStateOf(SourceType.M3U_URL) }
+    var m3uUrl by rememberSaveable { mutableStateOf("") }
+    var server by rememberSaveable { mutableStateOf("") }
+    var username by rememberSaveable { mutableStateOf("") }
+    var password by rememberSaveable { mutableStateOf("") }
+    var code by rememberSaveable { mutableStateOf("") }
+    var passwordVisible by rememberSaveable { mutableStateOf(false) }
     // Файл, выбранный системным проводником: адрес и имя для подписи на экране.
-    var pickedFile by remember { mutableStateOf<Pair<String, String?>?>(null) }
+    var pickedFile by rememberSaveable { mutableStateOf<Pair<String, String?>?>(null) }
     // Счётчик запросов фокуса: смена способа ставит фокус в первое поле ввода.
     var focusEpoch by remember { mutableStateOf(0) }
+    // Начальные данные из активного источника подставляются только один раз: после
+    // пересоздания экрана уже введённые пользователем значения не затираются.
+    var initialApplied by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
 
     // Файл становится полноценным источником: берём persistable-разрешение, чтобы каталог
     // можно было перечитать позже без повторного выбора файла.
     val pickPlaylist = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            runCatching {
+            runCatchingCancellable {
                 context.contentResolver.takePersistableUriPermission(
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION,
@@ -141,7 +147,9 @@ fun OnboardingScreen(
     }
 
     LaunchedEffect(initial) {
-        when (val source = initial) {
+        val source = initial ?: return@LaunchedEffect
+        if (initialApplied) return@LaunchedEffect
+        when (source) {
             is PlaylistSource.M3uUrl -> {
                 sourceType = SourceType.M3U_URL
                 m3uUrl = source.url
@@ -163,9 +171,8 @@ fun OnboardingScreen(
                 sourceType = SourceType.FILE
                 pickedFile = source.uri to source.name
             }
-
-            null -> Unit
         }
+        initialApplied = true
     }
 
     // Отправка формы одна и та же для кнопки «Подключить» и клавиши «Готово» на системной
@@ -579,7 +586,7 @@ private fun OnboardingField(
     // клавиатура выезжала бы сама при каждом открытии онбординга.
     LaunchedEffect(focusEpoch) {
         if (focusEpoch > 0 && enabled) {
-            runCatching { focusRequester.requestFocus() }
+            runCatchingCancellable { focusRequester.requestFocus() }
         }
     }
 
@@ -647,7 +654,7 @@ private fun OnboardingField(
                         focused = focus.isFocused
                         if (focus.isFocused) {
                             keyboard?.show()
-                            scope.launch { runCatching { bringIntoView.bringIntoView() } }
+                            scope.launch { runCatchingCancellable { bringIntoView.bringIntoView() } }
                         }
                     }
                     .onPreviewKeyEvent { event ->
@@ -931,7 +938,7 @@ private enum class SourceType(val title: String) {
 
 /** Имя выбранного файла для подписи; `null`, если провайдер его не отдал. */
 private fun displayNameOf(context: android.content.Context, uri: String): String? =
-    runCatching {
+    runCatchingCancellable {
         context.contentResolver.query(android.net.Uri.parse(uri), null, null, null, null)?.use { cursor ->
             val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
             if (index >= 0 && cursor.moveToFirst()) cursor.getString(index) else null

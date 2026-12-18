@@ -15,7 +15,7 @@ import com.mops1k.smotrishka.tv.core.data.CatalogStore
 import com.mops1k.smotrishka.tv.core.data.CatalogUpdater
 import com.mops1k.smotrishka.tv.core.data.EpgImportDao
 import com.mops1k.smotrishka.tv.core.data.EpgImportTracker
-import com.mops1k.smotrishka.tv.core.data.SearchDao
+import com.mops1k.smotrishka.tv.core.data.EpgProvider
 import com.mops1k.smotrishka.tv.core.data.SearchRepository
 import com.mops1k.smotrishka.tv.core.data.EpgDao
 import com.mops1k.smotrishka.tv.core.data.EpgGuideDao
@@ -25,6 +25,7 @@ import com.mops1k.smotrishka.tv.core.data.EpgGuideValidator
 import com.mops1k.smotrishka.tv.core.data.EpgLoader
 import com.mops1k.smotrishka.tv.core.data.EpgMapper
 import com.mops1k.smotrishka.tv.core.data.EpgStore
+import com.mops1k.smotrishka.tv.core.data.EpgTimeMigration
 import com.mops1k.smotrishka.tv.core.data.FavoritesStore
 import com.mops1k.smotrishka.tv.core.data.HttpBytesClient
 import com.mops1k.smotrishka.tv.core.data.HttpTextClient
@@ -106,6 +107,24 @@ object DataModule {
             }
             .build()
 
+    /**
+     * Отдельный клиент портала медиатеки с короткими таймаутами.
+     *
+     * Интерактивные запросы каталога не должны ждать по несколько минут, как загрузка
+     * программы передач; отмена корутины дополнительно отменяет сам вызов.
+     */
+    @Provides
+    @Singleton
+    @VodHttpClient
+    fun vodHttpClient(): OkHttpClient =
+        OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(30, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+
     @Provides
     @Singleton
     fun database(
@@ -128,14 +147,10 @@ object DataModule {
     fun epgGuideDao(database: SmotrishkaDatabase): EpgGuideDao = database.epgGuideDao()
 
     @Provides
-    fun searchDao(database: SmotrishkaDatabase): SearchDao = database.searchDao()
-
-    @Provides
     fun searchRepository(
-        catalogDao: CatalogDao,
-        epgDao: EpgDao,
-        searchDao: SearchDao,
-    ): SearchRepository = SearchRepository(catalogDao, epgDao, searchDao)
+        catalogStore: CatalogStore,
+        epgProvider: EpgProvider,
+    ): SearchRepository = SearchRepository(catalogStore, epgProvider)
 
     @Provides
     @Singleton
@@ -267,6 +282,7 @@ object DataModule {
         epgGuideRepository: EpgGuideRepository,
         epgGuideStateStore: EpgGuideStateStore,
         epgImportTracker: EpgImportTracker,
+        epgTimeMigration: EpgTimeMigration,
         clock: java.time.Clock,
     ): CatalogUpdater = CatalogUpdater(
         catalogStore = catalogStore,
@@ -278,6 +294,7 @@ object DataModule {
         guideRepository = epgGuideRepository,
         guideState = epgGuideStateStore,
         importTracker = epgImportTracker,
+        epgTimeMigration = epgTimeMigration,
         // Гиды огромные, поэтому дописываются потоком, а не целиком в память.
         streamImporter = EpgStreamImporter(
             client = HttpBytesClient(httpClient),

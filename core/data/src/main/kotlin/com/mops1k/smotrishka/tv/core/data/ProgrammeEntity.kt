@@ -3,6 +3,12 @@ package com.mops1k.smotrishka.tv.core.data
 import androidx.room.Entity
 import androidx.room.Index
 
+/** Владелец передачи: её обновил провайдерский гид (свои записи он заменяет). */
+internal const val PROGRAMME_OWNER_PROVIDER = "provider"
+
+/** Владелец передачи: она добавлена пользовательским гидом (только дополняет базу). */
+internal const val PROGRAMME_OWNER_USER = "user"
+
 /**
  * Передача в базе программы передач.
  *
@@ -16,7 +22,9 @@ import androidx.room.Index
  * @param subTitle подзаголовок;
  * @param description описание;
  * @param catchupId идентификатор для архивного запроса;
- * @param iconUrl кадр передачи.
+ * @param iconUrl кадр передачи;
+ * @param owner кто владеет записью: провайдер или пользовательский гид;
+ * @param importToken идентификатор прохода импорта провайдера для удаления устаревших записей.
  */
 @Entity(
     tableName = "programmes",
@@ -34,4 +42,6 @@ data class ProgrammeEntity(
     val description: String?,
     val catchupId: String?,
     val iconUrl: String?,
+    val owner: String,
+    val importToken: String,
 )

@@ -9,11 +9,26 @@ import java.io.File
  * на разрывах меток времени ставится `#EXT-X-DISCONTINUITY`: плеер корректно переживает скачок
  * PTS, а не встаёт в буферизацию (что и происходило при склейке байтов в один файл).
  *
- * Сегменты лежат на диске, в памяти только их список.
+ * Сегменты лежат на диске, в памяти только их список. Кэш ограничен числом сегментов, возрастом
+ * и суммарным размером: старые файлы удаляются, чтобы архив не съел память приставки.
+ *
+ * @param maxCacheBytes сколько байт сегментов держать в кэше;
+ * @param maxEntryAgeMs сколько миллисекунд держать сегмент;
+ * @param nowMillis текущее время (подменяется в тестах).
  */
-class LocalHlsServer {
+class LocalHlsServer(
+    private val maxCacheBytes: Long = MAX_CACHE_BYTES,
+    private val maxEntryAgeMs: Long = MAX_ENTRY_AGE_MS,
+    private val nowMillis: () -> Long = System::currentTimeMillis,
+) {
 
-    private data class Entry(val name: String, val file: File?, val discontinuity: Boolean)
+    private data class Entry(
+        val name: String,
+        val file: File?,
+        val discontinuity: Boolean,
+        val addedAt: Long,
+        val size: Long,
+    )
 
     /** Отступ старта от живого края; растёт, если канал не успевает отдавать сегменты. */
     @Volatile
@@ -37,6 +52,7 @@ class LocalHlsServer {
     @Volatile
     var eventPlaylist: Boolean = false
 
+    private val lock = Any()
     private val entries = mutableListOf<Entry>()
     private val remoteUrls = mutableMapOf<String, String>()
     private var remoteCounter = 0
@@ -45,19 +61,21 @@ class LocalHlsServer {
 
     /** Добавляет сегмент в плейлист. */
     fun add(file: File, discontinuity: Boolean) {
-        synchronized(entries) {
-            entries += Entry(file.name, file, discontinuity)
-            // Держим плейлист коротким: плееру хватает последних двух минут.
-            // Файл удаляем вместе с записью, иначе архив забивает диск (ENOSPC).
-            while (entries.size > MAX_ENTRIES) {
-                entries.removeAt(0)?.file?.delete()
-                removed++
-            }
+        val now = nowMillis()
+        synchronized(lock) {
+            entries += Entry(
+                name = file.name,
+                file = file,
+                discontinuity = discontinuity,
+                addedAt = now,
+                size = file.length(),
+            )
+            evictLocked(now)
         }
     }
 
     /** Сколько сегментов сейчас в плейлисте. */
-    val entryCount: Int get() = synchronized(entries) { entries.size }
+    val entryCount: Int get() = synchronized(lock) { entries.size }
 
     /**
      * Добавляет сегмент ссылкой на провайдера, без скачивания.
@@ -65,15 +83,18 @@ class LocalHlsServer {
      * Так архив не занимает диск: плеер тянет сегменты напрямую, а сервер отдаёт редирект.
      */
     fun addRemote(url: String) {
-        val name = "remote-${remoteCounter++}.ts"
-        synchronized(remoteUrls) { remoteUrls[name] = url }
-        synchronized(entries) {
-            entries += Entry(name, null, false)
-            while (entries.size > MAX_ENTRIES) {
-                val evicted = entries.removeAt(0)
-                synchronized(remoteUrls) { remoteUrls.remove(evicted.name) }
-                removed++
-            }
+        val now = nowMillis()
+        synchronized(lock) {
+            val name = "remote-${remoteCounter++}"
+            remoteUrls[name] = url
+            entries += Entry(
+                name = name,
+                file = null,
+                discontinuity = false,
+                addedAt = now,
+                size = 0L,
+            )
+            evictLocked(now)
         }
     }
 
@@ -93,9 +114,9 @@ class LocalHlsServer {
         runCatching { server?.close() }
         server = null
         // Сегменты больше не нужны: освобождаем место на диске.
-        synchronized(entries) {
+        synchronized(lock) {
             entries.forEach { it.file?.delete() }
-            synchronized(remoteUrls) { remoteUrls.clear() }
+            remoteUrls.clear()
             entries.clear()
         }
     }
@@ -115,12 +136,12 @@ class LocalHlsServer {
             runCatching {
                 val reader = connection.getInputStream().bufferedReader()
                 val requestLine = reader.readLine().orEmpty()
-                while (reader.readLine()?.isNotEmpty() == true) Unit
+                while (reader.readLine()?.isNotEmpty() == true) { }
 
                 val path = requestLine.split(' ').getOrNull(1).orEmpty()
                 val output = connection.getOutputStream()
                 val name = path.substringAfterLast('/')
-                val remote = synchronized(remoteUrls) { remoteUrls[name] }
+                val remote = synchronized(lock) { remoteUrls[name] }
                 if (remote != null) {
                     // Сегмент живёт у провайдера: отдаём редирект, диск не используем.
                     output.write(
@@ -159,8 +180,7 @@ class LocalHlsServer {
     }
 
     private fun playlist(): String {
-        val snapshot = synchronized(entries) { entries.toList() }
-        val sequence = synchronized(entries) { removed }
+        val (snapshot, sequence) = synchronized(lock) { entries.toList() to removed }
         val builder = StringBuilder()
         builder.append("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:11\n")
         // Номер последовательности растёт только при вытеснении сегментов: иначе плеер
@@ -196,9 +216,44 @@ class LocalHlsServer {
             field = value
         }
 
+    /** Удаляет просроченные и лишние сегменты; вызывается под [lock]. */
+    private fun evictLocked(now: Long) {
+        var totalBytes = 0L
+        val iterator = entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (now - entry.addedAt > maxEntryAgeMs) {
+                iterator.remove()
+                forgetLocked(entry)
+            } else {
+                totalBytes += entry.size
+            }
+        }
+        // Держим плейлист коротким по числу и байтам: плееру хватает последних минут.
+        while (entries.isNotEmpty() && (entries.size > MAX_ENTRIES || totalBytes > maxCacheBytes)) {
+            val oldest = entries.removeAt(0)
+            totalBytes -= oldest.size
+            forgetLocked(oldest)
+        }
+    }
+
+    private fun forgetLocked(entry: Entry) {
+        entry.file?.delete()
+        remoteUrls.remove(entry.name)
+        removed++
+    }
+
     private companion object {
         const val HOST = "127.0.0.1"
+
+        /** Сколько сегментов держим максимум: около двадцати минут эфира. */
         const val MAX_ENTRIES = 120
+
+        /** Жёсткий потолок кэша на диске. */
+        const val MAX_CACHE_BYTES = 64L * 1024 * 1024
+
+        /** Сегмент старше этого времени в плейлисте больше не нужен. */
+        const val MAX_ENTRY_AGE_MS = 10L * 60 * 1000
 
         /** Отступ старта по умолчанию, секунды (отрицательный — назад от края). */
         const val DEFAULT_START_OFFSET = -60

@@ -49,16 +49,38 @@ class EpgStore(
             dao.deleteProgrammes()
             dao.deleteChannels()
             dao.insertChannels(epg.channels.map(mapper::toEntity))
-            dao.insertProgrammes(epg.programmes.map(mapper::toEntity))
+            dao.insertProgrammes(epg.programmes.map { mapper.toEntity(it) })
         }
         markChanged()
     }
 
     /**
-     * Дополняет программу передач, не перетирая уже загруженную.
+     * Заменяет программу провайдерского гида, сохраняя пользовательские дополнения.
      *
-     * Нужно для публичных источников EPG: провайдер покрывает не все каналы, и программа
-     * из общего гида добавляет только те передачи, которых ещё нет.
+     * Все прежние передачи провайдера удаляются; пользовательские строки остаются, а
+     * новая передача с тем же ключом «канал + начало» заменяет пользовательскую как более
+     * приоритетная. Нужно не-потоковому пути загрузки гида.
+     *
+     * @param epg разобранный XMLTV провайдера.
+     */
+    suspend fun replaceProvider(epg: Epg) {
+        database.withTransaction {
+            dao.deleteProgrammesByOwner(PROGRAMME_OWNER_PROVIDER)
+            if (epg.channels.isNotEmpty()) dao.insertChannels(epg.channels.map(mapper::toEntity))
+            if (epg.programmes.isNotEmpty()) {
+                dao.insertProgrammes(epg.programmes.map { mapper.toEntity(it) })
+            }
+            dao.deleteOrphanChannels()
+        }
+        markChanged()
+    }
+
+    /**
+     * Дополняет программу передач пользовательским гидом, не перетирая уже загруженную.
+     *
+     * Публичные гиды покрывают не все каналы, поэтому программа из общего гида добавляет
+     * только те передачи, которых ещё нет. Владелец новых строк — пользовательский гид:
+     * последующее обновление провайдера их не удалит.
      *
      * @param epg разобранный XMLTV дополнительного источника.
      * @return сколько передач фактически добавлено.
@@ -67,20 +89,23 @@ class EpgStore(
         var added = 0
         database.withTransaction {
             dao.insertChannels(epg.channels.map(mapper::toEntity))
-            val entities = epg.programmes.map(mapper::toEntity)
-            val before = dao.countProgrammes()
-            dao.insertProgrammesMissing(entities)
+            val entities = epg.programmes.map {
+                mapper.toEntity(it, owner = PROGRAMME_OWNER_USER)
+            }
+            val inserted = dao.insertProgrammesMissing(entities)
             fillDescriptions(entities)
-            added = (dao.countProgrammes() - before).toInt().coerceAtLeast(0)
+            added = inserted.count { it != -1L }
         }
         markChanged()
         return added
     }
 
     /**
-     * Дописывает пачку передач, не перетирая уже загруженные.
+     * Дописывает пачку передач пользовательского гида, не перетирая уже загруженные.
      *
      * Используется потоковым импортом публичных гидов: пачки приходят по мере разбора.
+     * Новые строки помечаются владельцем-пользователем, чтобы провайдерский импорт мог
+     * заменять только свои передачи.
      *
      * @param channels каналы EPG из той же пачки;
      * @param programmes передачи пачки.
@@ -91,10 +116,44 @@ class EpgStore(
         database.withTransaction {
             if (channels.isNotEmpty()) dao.insertChannels(channels.map(mapper::toEntity))
             if (programmes.isNotEmpty()) {
-                val before = dao.countProgrammes()
-                val entities = programmes.map(mapper::toEntity)
-                dao.insertProgrammesMissing(entities)
+                val entities = programmes.map {
+                    mapper.toEntity(it, owner = PROGRAMME_OWNER_USER)
+                }
+                val inserted = dao.insertProgrammesMissing(entities)
                 fillDescriptions(entities)
+                added = inserted.count { it != -1L }
+            }
+        }
+        markChanged()
+        return added
+    }
+
+    /**
+     * Записывает пачку провайдерского гида, заменяя свои передачи по каналу и времени.
+     *
+     * Все строки получают [token] текущего прохода импорта. После успешного разбора
+     * [finishProviderImport] удалит строки провайдера, которые в этом проходе не обновились,
+     * поэтому старые названия и исчезнувшие передачи не остаются в окне.
+     *
+     * @param channels каналы EPG из пачки;
+     * @param programmes передачи пачки;
+     * @param token идентификатор текущего прохода импорта провайдера.
+     * @return сколько передач фактически добавлено.
+     */
+    suspend fun mergeProviderBatch(
+        channels: List<EpgChannel>,
+        programmes: List<Programme>,
+        token: String,
+    ): Int {
+        var added = 0
+        database.withTransaction {
+            if (channels.isNotEmpty()) dao.insertChannels(channels.map(mapper::toEntity))
+            if (programmes.isNotEmpty()) {
+                val before = dao.countProgrammes()
+                val entities = programmes.map {
+                    mapper.toEntity(it, owner = PROGRAMME_OWNER_PROVIDER, importToken = token)
+                }
+                dao.insertProgrammes(entities)
                 added = (dao.countProgrammes() - before).toInt().coerceAtLeast(0)
             }
         }
@@ -103,23 +162,53 @@ class EpgStore(
     }
 
     /**
-     * Дописывает описания уже загруженным передачам.
+     * Завершает успешный импорт провайдерского гида.
+     *
+     * Удаляет его устаревшие передачи в окне импорта и каналы, у которых не осталось передач.
+     * Пользовательские строки не затрагиваются: они дополняют программу и после обновления.
+     *
+     * @param token идентификатор прохода, которым помечены новые передачи;
+     * @param from начало окна импорта;
+     * @param to конец окна импорта.
+     */
+    suspend fun finishProviderImport(token: String, from: Instant, to: Instant) {
+        var removed = 0
+        database.withTransaction {
+            removed = dao.deleteStaleProviderProgrammes(
+                owner = PROGRAMME_OWNER_PROVIDER,
+                token = token,
+                fromAt = from.toEpochMilli(),
+                toAt = to.toEpochMilli(),
+            )
+            removed += dao.deleteOrphanChannels()
+        }
+        if (removed > 0) markChanged()
+    }
+
+    /**
+     * Дописывает описания уже загруженным передачам пачкой.
      *
      * Провайдерский гид и публичный могут описывать одну и ту же передачу: название и время
      * остаются провайдерскими, а описание дозаполняется, если его не было (замечание
-     * Александра 09.11.2026: описаний не было нигде).
+     * Александра 09.11.2026: описаний не было нигде). Описания пачки складываются в
+     * черновик и применяются одним UPDATE, без запроса на каждую передачу.
      *
      * @param entities передачи из импортированной пачки.
      */
     private suspend fun fillDescriptions(entities: List<ProgrammeEntity>) {
-        entities.forEach { entity ->
-            val description = entity.description?.takeIf { it.isNotBlank() } ?: return@forEach
-            dao.fillDescription(
+        val drafts = entities.mapNotNull { entity ->
+            val description = entity.description?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            ProgrammeDescriptionDraft(
                 channelId = entity.channelId,
                 startAt = entity.startAt,
                 description = description,
             )
         }
+        if (drafts.isEmpty()) return
+        dao.clearDescriptionDrafts()
+        dao.insertDescriptionDrafts(drafts)
+        dao.fillDescriptionsFromDrafts()
+        dao.clearDescriptionDrafts()
     }
 
     /**

@@ -1,136 +1,114 @@
 package com.mops1k.smotrishka.tv.core.data
 
+import java.time.Instant
+
 /**
- * Полнотекстовый поиск по каталогу и программе передач.
+ * Поиск по каталогу каналов и программе передач.
  *
- * Индекс (`search_index`, FTS4) собирается один раз после обновления каталога или гида и живёт
- * в базе. Одна строка поиска ищет сразу в трёх местах: названия каналов, названия категорий и
- * названия передач (текущих и ближайших).
+ * Каналы и категории ищутся по названию, передачи — только идущие сейчас по данным
+ * [EpgProvider] (с учётом сдвигов гида). Прошедшие, архивные и будущие передачи в выдачу
+ * не попадают. Результат-передача указывает на канал каталога, чтобы плеер открыл именно
+ * его, а не канал EPG.
  *
- * @param catalogDao каталог: категории и каналы;
- * @param epgDao программа передач;
- * @param searchDao полнотекстовый индекс.
+ * @param catalogStore хранилище каталога: категории и каналы;
+ * @param epgProvider провайдер текущих передач каналов.
  */
 class SearchRepository(
-    private val catalogDao: CatalogDao,
-    private val epgDao: EpgDao,
-    private val searchDao: SearchDao,
+    private val catalogStore: CatalogStore,
+    private val epgProvider: EpgProvider,
 ) {
 
     /**
-     * Готовит индекс, если он пуст (первый запуск или после очистки базы).
+     * Ищет каналы, категории и текущие передачи по строке.
      *
-     * @param nowMs текущее время в миллисекундах эпохи.
+     * @param raw строка из поля поиска;
+     * @param nowMs текущее время в миллисекундах эпохи — по нему выбираются идущие передачи;
+     * @return найденные результаты, не больше [MAX_RESULTS].
      */
-    suspend fun ensureIndexed(nowMs: Long = System.currentTimeMillis()) {
-        if (searchDao.count() > 0L) return
-        rebuild(nowMs)
-    }
+    suspend fun search(raw: String, nowMs: Long = System.currentTimeMillis()): List<SearchHit> {
+        val words = queryWords(raw)
+        if (words.isEmpty()) return emptyList()
 
-    /**
-     * Пересобирает индекс целиком.
-     *
-     * Передачи берём окном около текущего момента: искать имеет смысл то, что идёт сейчас или
-     * скоро начнётся, а весь гид (тысячи записей) только замедлил бы сборку на слабой приставке.
-     *
-     * @param nowMs текущее время в миллисекундах эпохи.
-     */
-    suspend fun rebuild(nowMs: Long = System.currentTimeMillis()) {
-        val categories = catalogDao.categories()
-        val channels = catalogDao.channels()
-        val categoryNames = categories.associate { it.id to it.name }
-        val channelNames = channels.associate { it.id to it.name }
-
-        val rows = buildList {
-            categories.forEach { category ->
-                add(
-                    SearchIndexEntity(
-                        kind = KIND_CATEGORY,
-                        refId = category.id,
-                        title = category.name,
-                        subtitle = SUBTITLE_CATEGORY,
-                    ),
-                )
-            }
-            channels.forEach { channel ->
-                add(
-                    SearchIndexEntity(
-                        kind = KIND_CHANNEL,
-                        refId = channel.id,
-                        title = channel.name,
-                        subtitle = categoryNames[channel.categoryId].orEmpty(),
-                    ),
-                )
-            }
-            epgDao.programmesInRange(nowMs - PROGRAMME_BACK_MS, nowMs + PROGRAMME_FORWARD_MS)
-                .forEach { programme ->
+        val catalog = catalogStore.playlist()
+        val categoryNames = catalog.categories.associate { it.id to it.name }
+        val channelsById = catalog.channels.associateBy { it.id }
+        val catalogHits = buildList {
+            catalog.categories
+                .filter { matches(it.name, words) }
+                .forEach { category ->
                     add(
-                        SearchIndexEntity(
-                            kind = KIND_PROGRAMME,
-                            refId = programme.channelId,
-                            title = programme.title,
-                            subtitle = channelNames[programme.channelId].orEmpty(),
+                        SearchHit(
+                            kind = SearchHitKind.CATEGORY,
+                            refId = category.id,
+                            title = category.name,
+                            subtitle = SUBTITLE_CATEGORY,
+                        ),
+                    )
+                }
+            catalog.channels
+                .filter { matches(it.name, words) }
+                .forEach { channel ->
+                    add(
+                        SearchHit(
+                            kind = SearchHitKind.CHANNEL,
+                            refId = channel.id.value,
+                            title = channel.name,
+                            subtitle = channel.categoryId?.let(categoryNames::get).orEmpty(),
                         ),
                     )
                 }
         }
 
-        searchDao.clear()
-        rows.chunked(INSERT_CHUNK).forEach { chunk -> searchDao.insertAll(chunk) }
+        val current = epgProvider.current(
+            channels = catalog.channels,
+            now = Instant.ofEpochMilli(nowMs),
+        )
+        val programmeHits = current.mapNotNull { (channelId, programme) ->
+            if (!matches(programme.title, words)) return@mapNotNull null
+            val channel = channelsById[channelId] ?: return@mapNotNull null
+            SearchHit(
+                kind = SearchHitKind.PROGRAMME,
+                refId = channelId.value,
+                title = programme.title,
+                subtitle = channel.name,
+            )
+        }
+
+        return (catalogHits + programmeHits).take(MAX_RESULTS)
     }
 
+    /** Слова запроса: служебные символы отбрасываются, ищем каждое слово по префиксу. */
+    private fun queryWords(raw: String): List<String> =
+        raw.replace(Regex("[^\\p{L}\\p{N}]+"), " ")
+            .trim()
+            .split(' ')
+            .filter { it.isNotEmpty() }
+
     /**
-     * Ищет совпадения по одной строке.
+     * Совпадает ли название с запросом.
      *
-     * @param raw строка из поля поиска.
-     * @return найденные записи, не больше лимита индекса.
+     * Правило одно для каналов, категорий и передач: каждое слово запроса должно быть
+     * префиксом одного из слов названия без учёта регистра.
+     *
+     * @param title проверяемое название;
+     * @param words слова запроса.
      */
-    suspend fun search(raw: String): List<SearchHit> {
-        val match = matchExpression(raw) ?: return emptyList()
-        return searchDao.search(match).map { row ->
-            SearchHit(
-                kind = when (row.kind) {
-                    KIND_CATEGORY -> SearchHitKind.CATEGORY
-                    KIND_PROGRAMME -> SearchHitKind.PROGRAMME
-                    else -> SearchHitKind.CHANNEL
-                },
-                refId = row.refId,
-                title = row.title,
-                subtitle = row.subtitle,
-            )
+    private fun matches(title: String, words: List<String>): Boolean {
+        val titleWords = title
+            .split(Regex("[^\\p{L}\\p{N}]+"))
+            .filter { it.isNotEmpty() }
+            .map { it.lowercase() }
+        return words.all { word ->
+            val normalized = word.lowercase()
+            titleWords.any { it.startsWith(normalized) }
         }
     }
 
     private companion object {
-        const val KIND_CHANNEL = "channel"
-        const val KIND_CATEGORY = "category"
-        const val KIND_PROGRAMME = "programme"
+        /** Сколько результатов максимум отдаём в оверлей поиска. */
+        const val MAX_RESULTS = 60
+
+        /** Подпись категории в выдаче. */
         const val SUBTITLE_CATEGORY = "Категория"
-
-        /** Окно передач в индексе: два часа назад и двенадцать вперёд. */
-        const val PROGRAMME_BACK_MS = 2 * 60 * 60 * 1000L
-        const val PROGRAMME_FORWARD_MS = 12 * 60 * 60 * 1000L
-
-        /** Сколько строк индекса вставляем за одну транзакцию. */
-        const val INSERT_CHUNK = 400
-
-        /**
-         * Собирает выражение FTS4 MATCH.
-         *
-         * Служебные символы выбрасываем (иначе запрос падает на кавычках и операторах), каждое
-         * слово ищем по префиксу, слова объединяем через `AND`.
-         *
-         * @param raw строка пользователя.
-         * @return выражение или `null`, если после чистки ничего не осталось.
-         */
-        fun matchExpression(raw: String): String? {
-            val words = raw
-                .replace(Regex("[^\\p{L}\\p{N}]+"), " ")
-                .trim()
-                .split(' ')
-                .filter { it.isNotEmpty() }
-            if (words.isEmpty()) return null
-            return words.joinToString(" AND ") { "$it*" }
-        }
     }
 }

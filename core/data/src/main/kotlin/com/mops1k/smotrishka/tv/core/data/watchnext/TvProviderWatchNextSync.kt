@@ -7,6 +7,7 @@ import androidx.tvprovider.media.tv.PreviewChannel
 import androidx.tvprovider.media.tv.PreviewChannelHelper
 import androidx.tvprovider.media.tv.PreviewProgram
 import androidx.tvprovider.media.tv.TvContractCompat
+import com.mops1k.smotrishka.tv.core.data.runCatchingCancellable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -33,7 +34,7 @@ class TvProviderWatchNextSync(
                 clearChannel()
                 return@withContext
             }
-            val channelId = runCatching { ensureChannel(cards.first().deepLink) }
+            val channelId = runCatchingCancellable { ensureChannel(cards.first().deepLink) }
                 .onFailure { Log.w(TAG, "не удалось получить канал ленты", it) }
                 .getOrNull()
                 ?: return@withContext
@@ -44,7 +45,7 @@ class TvProviderWatchNextSync(
                 // самый большой вес: иначе строка показывается справа налево.
                 val weight = cards.size - 1 - index
                 Log.d(TAG, "карточка ${index + 1}/${cards.size}: «${card.title}» weight=$weight")
-                runCatching {
+                runCatchingCancellable {
                     helper.publishPreviewProgram(program(channelId, weight, card))
                 }.onFailure { error ->
                     Log.w(TAG, "карточка «${card.title}» не опубликована", error)
@@ -86,7 +87,7 @@ class TvProviderWatchNextSync(
 
     /** Убирает канал ленты вместе с карточками. */
     private fun clearChannel() {
-        val existing = runCatching { helper.allChannels }
+        val existing = runCatchingCancellable { helper.allChannels }
             .onFailure { Log.w(TAG, "не удалось прочитать каналы ленты", it) }
             .getOrDefault(emptyList())
         if (existing.isEmpty()) {
@@ -94,7 +95,7 @@ class TvProviderWatchNextSync(
             return
         }
         existing.filter { it.displayName?.toString() == CHANNEL_NAME }.forEach { channel ->
-            runCatching {
+            runCatchingCancellable {
                 deletePrograms(channel.id)
                 helper.deletePreviewChannel(channel.id)
                 Log.d(TAG, "канал ленты удалён: ${channel.id}")
@@ -104,7 +105,7 @@ class TvProviderWatchNextSync(
 
     /** Удаляет все карточки канала: они публикуются заново по текущей ленте. */
     private fun deletePrograms(channelId: Long) {
-        runCatching {
+        runCatchingCancellable {
             context.contentResolver.delete(
                 TvContractCompat.buildPreviewProgramsUriForChannel(channelId),
                 null,

@@ -1,6 +1,9 @@
 package com.mops1k.smotrishka.tv.core.data.backup
 
 import com.google.common.truth.Truth.assertThat
+import com.google.common.truth.Truth.assertWithMessage
+import com.google.gson.annotations.SerializedName
+import java.lang.reflect.Modifier
 import org.junit.Test
 
 /**
@@ -23,6 +26,19 @@ class SettingsBackupCodecTest {
             player = SettingsBackup.Player(bufferSeconds = 10, videoQuality = "HD"),
             guides = listOf(SettingsBackup.Guide(url = "https://example.com/g.xml", name = "Гид")),
             favorites = listOf("one", "two"),
+            vod = SettingsBackup.Vod(
+                url = "https://vod.example.com",
+                key = "portal-key",
+                favorites = listOf(
+                    SettingsBackup.Favorite(
+                        titleId = 42,
+                        title = "Фильм",
+                        year = 2024,
+                        kind = "MULTISTREAM",
+                        addedAtMillis = 1_760_000_000_001L,
+                    ),
+                ),
+            ),
             update = SettingsBackup.Update(includePrereleases = true),
         )
 
@@ -60,5 +76,36 @@ class SettingsBackupCodecTest {
 
         assertThat((result as SettingsBackupReadResult.Success).backup.favorites)
             .containsExactly("one")
+    }
+
+    @Test
+    fun `все поля файла настроек помечены SerializedName`() {
+        val classes = mutableListOf<Class<*>>()
+
+        fun collect(type: Class<*>) {
+            if (type.simpleName == "Companion" || type in classes) return
+            classes += type
+            type.declaredClasses.forEach(::collect)
+        }
+
+        collect(SettingsBackup::class.java)
+        classes.forEach { type ->
+            type.declaredFields
+                .filterNot { Modifier.isStatic(it.modifiers) || it.isSynthetic }
+                .forEach { field ->
+                    assertWithMessage("Поле ${type.simpleName}.${field.name}")
+                        .that(field.isAnnotationPresent(SerializedName::class.java))
+                        .isTrue()
+                }
+        }
+        assertThat(classes.map { it.simpleName }).containsAtLeast(
+            "SettingsBackup",
+            "Source",
+            "Player",
+            "Guide",
+            "Vod",
+            "Favorite",
+            "Update",
+        )
     }
 }

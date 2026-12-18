@@ -14,6 +14,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import com.mops1k.smotrishka.tv.core.data.runCatchingCancellable
 
 /**
  * Точка входа приложения: инициализирует граф зависимостей Hilt,
@@ -59,23 +60,17 @@ class SmotrishkaApplication : Application(), Configuration.Provider {
         super.onCreate()
         CrashGuard.install(this)
         updateScheduler.schedulePeriodic()
-        // Пояс устройства учитываем один раз: провайдеры часто отдают сетку без зоны,
-        // и без поправки все передачи уезжают на смещение пояса (замечание 09.11.2026).
-        CoroutineScope(Dispatchers.IO).launch {
-            runCatching { playerSettings.applyAutoEpgShiftOnce() }
-                .onFailure { android.util.Log.e("SmotrishkaSync", "epg shift init failed", it) }
-        }
         // Стартовое обновление и срок следующей загрузки гида решаем вместе: без файлового
         // источника немедленный гид уже входит в разовую синхронизацию, поэтому второй
         // воркер не ставим. Иначе старт поднимал два воркера, и оба качали один гид.
         CoroutineScope(Dispatchers.IO).launch {
-            val fromFile = runCatching { playerSettings.fileSourceUri.first() }.getOrNull()
+            val fromFile = runCatchingCancellable { playerSettings.fileSourceUri.first() }.getOrNull()
             if (fromFile == null) {
                 updateScheduler.syncNow()
             } else {
                 android.util.Log.d("SmotrishkaSync", "каталог из файла: автосинхронизация пропущена")
             }
-            runCatching { guideRefreshPlanner.plan(scheduleImmediate = fromFile != null) }
+            runCatchingCancellable { guideRefreshPlanner.plan(scheduleImmediate = fromFile != null) }
                 .onSuccess { delay ->
                     android.util.Log.d("SmotrishkaSync", "гид обновится через $delay мс")
                 }
@@ -84,23 +79,23 @@ class SmotrishkaApplication : Application(), Configuration.Provider {
         // Стартовый набор гидов: без него фоновая программа передач не соберётся,
         // если у плейлиста нет своего адреса гида.
         CoroutineScope(Dispatchers.IO).launch {
-            runCatching { epgGuides.ensureDefaults() }
+            runCatchingCancellable { epgGuides.ensureDefaults() }
                 .onFailure { android.util.Log.e("SmotrishkaSync", "epg guides seed failed", it) }
         }
         CoroutineScope(Dispatchers.IO).launch {
             // Определение языка по названию канала: настройка действует на разбор плейлиста,
             // поэтому парсер получает её при старте приложения (замечание 09.11.2026).
-            runCatching { m3uParser.languageFromName = playerSettings.languageFromName.first() }
+            runCatchingCancellable { m3uParser.languageFromName = playerSettings.languageFromName.first() }
                 .onFailure { android.util.Log.e("SmotrishkaSync", "language from name init failed", it) }
         }
         // Проверка архива раз в сутки: значок в списке ставится по факту выдачи, а не по тегу.
         CoroutineScope(Dispatchers.IO).launch {
-            runCatching { archiveProbe.runIfStale() }
+            runCatchingCancellable { archiveProbe.runIfStale() }
                 .onFailure { android.util.Log.e("SmotrishkaSync", "archive probe failed", it) }
         }
         // Проверка обновлений приложения: раз в сутки и только по Wi-Fi, если так настроено.
-        // Сбои здесь не должны мешать старту — внутри всё в runCatching.
-        runCatching { updateRepository.checkOnStartup() }
+        // Сбои здесь не должны мешать старту — внутри всё в runCatchingCancellable.
+        runCatchingCancellable { updateRepository.checkOnStartup() }
             .onFailure { android.util.Log.e("SmotrishkaUpdate", "startup update check failed", it) }
     }
 }

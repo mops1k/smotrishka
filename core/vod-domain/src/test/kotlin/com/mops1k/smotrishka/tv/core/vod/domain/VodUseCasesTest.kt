@@ -10,6 +10,7 @@ import com.mops1k.smotrishka.tv.core.vod.domain.event.VodPortalConnected
 import com.mops1k.smotrishka.tv.core.vod.domain.event.VodPortalRejected
 import com.mops1k.smotrishka.tv.core.vod.domain.model.VodCategory
 import com.mops1k.smotrishka.tv.core.vod.domain.model.VodCategoryId
+import com.mops1k.smotrishka.tv.core.vod.domain.model.VodEpisodeNumber
 import com.mops1k.smotrishka.tv.core.vod.domain.model.VodPortalConfig
 import com.mops1k.smotrishka.tv.core.vod.domain.model.VodTitleId
 import com.mops1k.smotrishka.tv.core.vod.domain.testing.FakeVodClock
@@ -24,6 +25,7 @@ import com.mops1k.smotrishka.tv.core.vod.domain.usecase.ConnectVodPortal
 import com.mops1k.smotrishka.tv.core.vod.domain.usecase.ObserveVodConnection
 import com.mops1k.smotrishka.tv.core.vod.domain.usecase.SaveVodPlaybackProgress
 import com.mops1k.smotrishka.tv.core.vod.domain.usecase.SearchVodTitles
+import com.mops1k.smotrishka.tv.core.vod.domain.usecase.StartVodPlayback
 import com.mops1k.smotrishka.tv.core.vod.domain.usecase.ToggleVodFavorite
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
@@ -104,6 +106,68 @@ class VodUseCasesTest {
         connect(config = config, favorites = favorites, progress = progress)(configOf())
 
         assertThat(favorites.favorites.first().items).hasSize(1)
+    }
+
+    @Test
+    fun `ошибка другого портала не затирает подключение и данные`() = runTest {
+        val config = InMemoryVodConfigPort()
+        val favorites = InMemoryVodFavoritesPort()
+        val progress = InMemoryVodProgressPort()
+        val portal = FakeVodPortalPort()
+        val connect = connect(config = config, favorites = favorites, progress = progress, portal = portal)
+        connect(configOf())
+        favorites.replace(VodFavorites().add(sampleTitle(1), atMillis = 5))
+        progress.save(VodPlaybackProgress(titleId = VodTitleId(1), positionMillis = 60_000))
+
+        portal.failure = VodFailure.SubscriptionRequired
+        val failed = connect(configOf("http://other.example/api/v1/"))
+
+        assertThat(failed).isInstanceOf(VodResult.Failure::class.java)
+        val stillConnected = config.status.first() as VodPortalStatus.Connected
+        assertThat(stillConnected.config.url.value).isEqualTo("http://portal.example/api/v1/")
+
+        portal.failure = null
+        val back = connect(configOf())
+        assertThat(back).isInstanceOf(VodResult.Success::class.java)
+        assertThat(favorites.favorites.first().items).hasSize(1)
+        assertThat(progress.progress.first()).hasSize(1)
+    }
+
+    @Test
+    fun `успешное подключение другого портала после ошибки очищает данные`() = runTest {
+        val config = InMemoryVodConfigPort()
+        val favorites = InMemoryVodFavoritesPort()
+        val progress = InMemoryVodProgressPort()
+        val portal = FakeVodPortalPort()
+        val connect = connect(config = config, favorites = favorites, progress = progress, portal = portal)
+        connect(configOf())
+        favorites.replace(VodFavorites().add(sampleTitle(1), atMillis = 5))
+        progress.save(VodPlaybackProgress(titleId = VodTitleId(1), positionMillis = 60_000))
+
+        portal.failure = VodFailure.SubscriptionRequired
+        connect(configOf("http://other.example/api/v1/"))
+        portal.failure = null
+        val switched = connect(configOf("http://other.example/api/v1/"))
+
+        assertThat(switched).isInstanceOf(VodResult.Success::class.java)
+        assertThat(favorites.favorites.first().items).isEmpty()
+        assertThat(progress.progress.first()).isEmpty()
+    }
+
+    @Test
+    fun `тот же адрес с другим ключом считается другим порталом`() = runTest {
+        val config = InMemoryVodConfigPort()
+        val favorites = InMemoryVodFavoritesPort()
+        val progress = InMemoryVodProgressPort()
+        val connect = connect(config = config, favorites = favorites, progress = progress)
+        connect(configOf())
+        favorites.replace(VodFavorites().add(sampleTitle(1), atMillis = 5))
+        progress.save(VodPlaybackProgress(titleId = VodTitleId(1), positionMillis = 60_000))
+
+        connect(configOf(rawKey = "e8179fbc74ceedf-731012aca5e3899"))
+
+        assertThat(favorites.favorites.first().items).isEmpty()
+        assertThat(progress.progress.first()).isEmpty()
     }
 
     @Test
@@ -191,5 +255,66 @@ class VodUseCasesTest {
 
         val event: VodEvent = bus.published.single()
         assertThat(event.occurredAtMillis).isEqualTo(777)
+    }
+
+    @Test
+    fun `старт той же незавершённой серии сохраняет позицию`() = runTest {
+        val progress = InMemoryVodProgressPort()
+        val save = SaveVodPlaybackProgress(progress, FakeVodEventBus(), FakeVodClock())
+        val start = StartVodPlayback(progress, FakeVodEventBus(), FakeVodClock())
+        val season = VodTitleId(10)
+        val episode = VodTitleId(11)
+        save(
+            titleId = season,
+            positionMillis = 50_000,
+            durationMillis = 300_000,
+            episodeId = episode,
+            episodeNumber = VodEpisodeNumber(1),
+        )
+
+        start(titleId = season, episodeId = episode, episodeNumber = VodEpisodeNumber(1))
+
+        val stored = progress.progress.first().single()
+        assertThat(stored.positionMillis).isEqualTo(50_000)
+        assertThat(stored.durationMillis).isEqualTo(300_000)
+    }
+
+    @Test
+    fun `старт новой серии сбрасывает позицию прошлой`() = runTest {
+        val progress = InMemoryVodProgressPort()
+        val save = SaveVodPlaybackProgress(progress, FakeVodEventBus(), FakeVodClock())
+        val start = StartVodPlayback(progress, FakeVodEventBus(), FakeVodClock())
+        val season = VodTitleId(10)
+        val first = VodTitleId(11)
+        val second = VodTitleId(12)
+        save(
+            titleId = season,
+            positionMillis = 50_000,
+            durationMillis = 300_000,
+            episodeId = first,
+            episodeNumber = VodEpisodeNumber(1),
+        )
+
+        start(titleId = season, episodeId = second, episodeNumber = VodEpisodeNumber(2))
+
+        val stored = progress.progress.first().single()
+        assertThat(stored.episodeId).isEqualTo(second)
+        assertThat(stored.positionMillis).isEqualTo(0L)
+        assertThat(stored.durationMillis).isNull()
+    }
+
+    @Test
+    fun `повторный старт досмотренного фильма начинается с нуля`() = runTest {
+        val progress = InMemoryVodProgressPort()
+        val save = SaveVodPlaybackProgress(progress, FakeVodEventBus(), FakeVodClock())
+        val start = StartVodPlayback(progress, FakeVodEventBus(), FakeVodClock())
+        val movie = VodTitleId(20)
+        save(titleId = movie, positionMillis = 600_000, durationMillis = 600_000)
+
+        start(titleId = movie)
+
+        val stored = progress.progress.first().single()
+        assertThat(stored.positionMillis).isEqualTo(0L)
+        assertThat(stored.durationMillis).isNull()
     }
 }

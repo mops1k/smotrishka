@@ -90,8 +90,10 @@ class MainActivity : ComponentActivity() {
                 CompositionLocalProvider(
                     LocalToastController provides toastController,
                     LocalReduceMotion provides reduceMotion,
-                    // Размер шрифта раздаётся экранам: они применяют его к своим текстам.
+                    // Размер шрифта раздаётся экранам: они применяют его к своим текстам поверх
+                    // системного масштаба Android.
                     com.mops1k.smotrishka.tv.ui.common.LocalFontScale provides fontScale,
+                    com.mops1k.smotrishka.tv.ui.common.LocalSystemFontScale provides baseDensity.fontScale,
                     androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(
                         baseDensity.density,
                         baseDensity.fontScale,

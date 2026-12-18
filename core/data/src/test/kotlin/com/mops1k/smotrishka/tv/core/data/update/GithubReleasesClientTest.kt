@@ -1,7 +1,10 @@
 package com.mops1k.smotrishka.tv.core.data.update
 
 import com.google.common.truth.Truth.assertThat
+import com.google.common.truth.Truth.assertWithMessage
+import com.google.gson.annotations.SerializedName
 import com.mops1k.smotrishka.tv.core.data.HttpTextClient
+import java.lang.reflect.Modifier
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
@@ -125,6 +128,23 @@ class GithubReleasesClientTest {
         val result = offline.fetch(includePrereleases = false)
 
         assertThat(result).isInstanceOf(ReleasesResult.Failure::class.java)
+    }
+
+    @Test
+    fun `все поля JSON-моделей помечены SerializedName`() {
+        val models = GithubReleasesClient::class.java.declaredClasses
+            .filter { it.simpleName == "ReleaseJson" || it.simpleName == "AssetJson" }
+
+        assertThat(models.map { it.simpleName }).containsExactly("ReleaseJson", "AssetJson")
+        models.forEach { model ->
+            model.declaredFields
+                .filterNot { Modifier.isStatic(it.modifiers) || it.isSynthetic }
+                .forEach { field ->
+                    assertWithMessage("Поле ${model.simpleName}.${field.name}")
+                        .that(field.isAnnotationPresent(SerializedName::class.java))
+                        .isTrue()
+                }
+        }
     }
 
     private companion object {

@@ -36,4 +36,10 @@ abstract class MigrationsModule {
     @Binds
     @IntoSet
     abstract fun bindMigration6To7(migration: Migration6To7): Migration
+    @Binds
+    @IntoSet
+    abstract fun bindMigration7To8(migration: Migration7To8): Migration
+    @Binds
+    @IntoSet
+    abstract fun bindMigration8To9(migration: Migration8To9): Migration
 }

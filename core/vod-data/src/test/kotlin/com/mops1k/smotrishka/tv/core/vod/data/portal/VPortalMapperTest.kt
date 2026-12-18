@@ -159,4 +159,64 @@ class VPortalMapperTest {
         assertThat(titles).hasSize(1)
         assertThat(titles.single().year).isEqualTo(1999)
     }
+
+    @Test
+    fun `реальный ответ серии содержит варианты качества`() {
+        val episode = json(
+            """
+            {
+              "type": "stream",
+              "title": "Серия 1",
+              "fid": 147674,
+              "pfid": 147673,
+              "variants": {
+                "480": "http://host/S30/00025370/0/index1.m3u8",
+                "720": "http://host/S30/00025370/0/index2.m3u8",
+                "1080": "http://host/S30/00025370/0/index3.m3u8",
+                "auto": "http://host/S30/00025370/0/master.m3u8"
+              },
+              "url": "http://host/S30/00025370/0/master.m3u8",
+              "fhd": true, "4k": false, "hdr": false
+            }
+            """.trimIndent(),
+        )
+        val card = episode.toTitle()!!
+
+        val details = episode.toTitleDetails(card, VodTitleId(147674))
+
+        assertThat(details.stream?.qualities).containsExactly(
+            VodQuality.SD_480, "http://host/S30/00025370/0/index1.m3u8",
+            VodQuality.HD_720, "http://host/S30/00025370/0/index2.m3u8",
+            VodQuality.FULL_HD_1080, "http://host/S30/00025370/0/index3.m3u8",
+            VodQuality.AUTO, "http://host/S30/00025370/0/master.m3u8",
+        )
+        assertThat(details.streamUrl(quality = VodQuality.FULL_HD_1080))
+            .isEqualTo("http://host/S30/00025370/0/index3.m3u8")
+    }
+
+    @Test
+    fun `элементы сезона переносят варианты качества в серию`() {
+        val season = json(
+            """
+            {"type":"multistream","title":"Сезон 1","fid":147673,"items":[
+              {"type":"stream","title":"Серия 1","fid":147674,
+               "url":"http://host/ep1.m3u8",
+               "variants":{"480":"http://host/ep1-480.m3u8","720":"http://host/ep1-720.m3u8"}},
+              {"type":"stream","title":"Серия 2","fid":147675,"url":"http://host/ep2.m3u8"}
+            ]}
+            """.trimIndent(),
+        )
+        val card = season.toTitle()!!
+
+        val details = season.toTitleDetails(card, VodTitleId(147673))
+
+        val first = details.episode(VodTitleId(147674))!!
+        assertThat(first.qualities).containsExactly(
+            VodQuality.SD_480, "http://host/ep1-480.m3u8",
+            VodQuality.HD_720, "http://host/ep1-720.m3u8",
+        )
+        assertThat(details.episode(VodTitleId(147675))?.qualities).isEmpty()
+        assertThat(details.streamUrl(VodTitleId(147674), VodQuality.HD_720))
+            .isEqualTo("http://host/ep1-720.m3u8")
+    }
 }

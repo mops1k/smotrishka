@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   test-and-build:
-    name: Тесты и сборка debug
+    name: Тесты, debug APK и release R8
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -48,6 +48,8 @@ jobs:
           ./gradlew --no-daemon --console=plain
           :core:data:testDebugUnitTest
           :core:playlist:testDebugUnitTest
+          :core:vod-domain:testDebugUnitTest
+          :core:vod-data:testDebugUnitTest
           :app:testDebugUnitTest
 
       # Постоянный отладочный ключ: без него каждый прогон подписывал debug-APK свежим
@@ -73,6 +75,10 @@ jobs:
 
       - name: Сборка debug APK
         run: ./gradlew --no-daemon --console=plain :app:assembleDebug
+
+      # R8: проверяем, что минификация не выкинула поля Gson-моделей.
+      - name: Проверка release R8/Gson
+        run: ./gradlew --no-daemon --console=plain :app:verifyReleaseGson
 
       - name: Артефакт debug APK
         uses: actions/upload-artifact@v7

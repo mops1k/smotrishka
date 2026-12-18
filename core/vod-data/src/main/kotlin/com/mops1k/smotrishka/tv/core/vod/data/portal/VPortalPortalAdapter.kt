@@ -21,9 +21,10 @@ class VPortalPortalAdapter(
 
     override suspend fun loadCategories(config: VodPortalConfig): VodResult<List<VodCategory>> =
         when (val response = client.post(config.url.value, config.key.value, emptyMap())) {
-            is VodResult.Success -> {
+            is VodResult.Success -> mapVodResponse {
+                val categories = response.value.toCategories()
                 templates.rememberFrom(response.value)
-                VodResult.Success(response.value.toCategories())
+                categories
             }
             is VodResult.Failure -> response
         }

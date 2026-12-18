@@ -9,6 +9,7 @@ import kotlinx.coroutines.runBlocking
 import java.time.Clock
 import java.time.Instant
 import java.time.temporal.ChronoUnit
+import java.util.UUID
 
 /**
  * Потоковый импорт публичной программы передач.
@@ -46,8 +47,8 @@ class EpgStreamImporter(
      * @param backHours сколько часов назад брать передачи;
      * @param forwardHours сколько часов вперёд брать передачи;
      * @param catalogChannels каналы каталога для сопоставления; пустой список — без фильтра;
-     * @param replace `true` — прежняя программа стирается (гид провайдера), `false` — гид
-     *   дополняет уже загруженную программу (гид пользователя).
+     * @param provider `true` — гид провайдера: его передачи заменяются и устаревшие удаляются;
+     *   `false` — пользовательский гид, который только дополняет уже загруженную программу.
      * @return результат импорта.
      */
     suspend fun import(
@@ -55,11 +56,12 @@ class EpgStreamImporter(
         backHours: Long,
         forwardHours: Long,
         catalogChannels: List<Channel> = emptyList(),
-        replace: Boolean = false,
+        provider: Boolean = false,
     ): EpgStreamResult {
         val now = clock.instant()
         val from = now.minus(backHours, ChronoUnit.HOURS)
         val to = now.plus(forwardHours, ChronoUnit.HOURS)
+        val importToken = UUID.randomUUID().toString()
 
         val filtering = catalogChannels.isNotEmpty()
         val matched = HashSet<String>()
@@ -71,11 +73,6 @@ class EpgStreamImporter(
         tracker?.start(url, now.toEpochMilli())
         val result = client.withStream(url) { stream ->
             runBlocking {
-                // Ответ получен успешно, поэтому стирать прежнюю программу уже безопасно:
-                // при 500/404 или обрыве сети старая программа останется на месте.
-                if (replace) {
-                    store.clear()
-                }
                 parser.parse(stream) { programmes, channels ->
                     // Каналы объявляются в начале файла: к первой пачке передач
                     // сопоставление уже готово, дальше просто накапливается.
@@ -90,7 +87,13 @@ class EpgStreamImporter(
                     val inWindow = programmes.filter { it.start.isBefore(to) && it.end.isAfter(from) }
                     val wanted = if (filtering) inWindow.filter { it.channelId in matched } else inWindow
                     val channelsToStore = if (filtering) channels.filter { it.id in matched } else channels
-                    added += runBlocking { store.mergeBatch(channelsToStore, wanted) }
+                    added += runBlocking {
+                        if (provider) {
+                            store.mergeProviderBatch(channelsToStore, wanted, importToken)
+                        } else {
+                            store.mergeBatch(channelsToStore, wanted)
+                        }
+                    }
                     // Прогресс пишется по ходу разбора: после обрыва видно, где остановились.
                     runBlocking {
                         tracker?.progress(
@@ -105,11 +108,14 @@ class EpgStreamImporter(
         }
         return when (result) {
             is HttpStreamResult.Success -> {
+                if (provider) {
+                    runBlocking { store.finishProviderImport(importToken, from, to) }
+                }
                 // Запись снимается только после полного разбора файла.
                 tracker?.finish(url)
                 android.util.Log.d(
                     "SmotrishkaSync",
-                    "epg stream: источник=$url добавлено=$added всего=${result.value}",
+                    "epg stream: источник=${RedactedUrl.of(url)} добавлено=$added всего=${result.value}",
                 )
                 EpgStreamResult.Success(added)
             }

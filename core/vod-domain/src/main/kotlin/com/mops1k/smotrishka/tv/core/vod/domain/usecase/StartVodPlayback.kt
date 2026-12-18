@@ -7,12 +7,14 @@ import com.mops1k.smotrishka.tv.core.vod.domain.model.VodTitleId
 import com.mops1k.smotrishka.tv.core.vod.domain.port.VodClock
 import com.mops1k.smotrishka.tv.core.vod.domain.port.VodEventBus
 import com.mops1k.smotrishka.tv.core.vod.domain.port.VodPlaybackProgressPort
-import kotlinx.coroutines.flow.first
 
 /**
  * Отмечает начало просмотра и запоминает серию.
  *
- * Существующая позиция сохраняется: открытие карточки не должно обнулять «Продолжить с …».
+ * Позиция той же незавершённой серии сохраняется: открытие карточки не должно обнулять
+ * «Продолжить с …». Переход на другую серию и повторный запуск досмотренного фильма
+ * начинаются с нуля: иначе следующая серия стартовала бы с конца прошлой, а досмотренный
+ * фильм сразу упирался бы в конец.
  *
  * @param progressPort история просмотра;
  * @param eventBus шина событий;
@@ -37,13 +39,17 @@ class StartVodPlayback(
         episodeNumber: VodEpisodeNumber? = null,
     ) {
         val now = clock.nowMillis()
-        val existing = progressPort.progress.first().firstOrNull { it.titleId == titleId }
-        val updated = (existing ?: VodPlaybackProgress(titleId = titleId)).copy(
-            episodeId = episodeId ?: existing?.episodeId,
-            episodeNumber = episodeNumber ?: existing?.episodeNumber,
-            updatedAtMillis = now,
-        )
-        progressPort.save(updated)
+        val updated = progressPort.update(titleId) { existing ->
+            val episodeChanged = existing != null && existing.episodeId != episodeId
+            val restart = existing != null && (existing.isFinished || episodeChanged)
+            val identitySource = if (episodeChanged) null else existing
+            (if (restart) VodPlaybackProgress(titleId = titleId) else existing ?: VodPlaybackProgress(titleId = titleId))
+                .copy(
+                    episodeId = episodeId ?: identitySource?.episodeId,
+                    episodeNumber = episodeNumber ?: identitySource?.episodeNumber,
+                    updatedAtMillis = now,
+                )
+        }
         eventBus.publish(
             VodPlaybackStarted(
                 titleId = titleId,

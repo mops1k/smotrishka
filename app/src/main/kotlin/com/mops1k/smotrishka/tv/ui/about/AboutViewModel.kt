@@ -1,6 +1,5 @@
 package com.mops1k.smotrishka.tv.ui.about
 
-import android.content.Context
 import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
@@ -9,11 +8,13 @@ import com.mops1k.smotrishka.tv.core.data.UpdateScheduler
 import com.mops1k.smotrishka.tv.core.data.backup.SettingsBackupResult
 import com.mops1k.smotrishka.tv.core.data.backup.SettingsBackupService
 import com.mops1k.smotrishka.tv.core.data.backup.SettingsImportResult
+import com.mops1k.smotrishka.tv.di.IoDispatcher
+import com.mops1k.smotrishka.tv.ui.common.DocumentFileIo
 import com.mops1k.smotrishka.tv.update.InstalledApp
 import com.mops1k.smotrishka.tv.update.UpdateRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
-import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -21,6 +22,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import com.mops1k.smotrishka.tv.core.data.runCatchingCancellable
 
 /**
  * Экран «О приложении»: версия сборки, блок обновления и перенос настроек.
@@ -29,7 +32,8 @@ import kotlinx.coroutines.launch
  * @param installedApp сведения об установленной сборке;
  * @param backupService экспорт и импорт настроек;
  * @param updateScheduler перезапуск обновления каталога после импорта;
- * @param context контекст приложения для чтения и записи файла настроек.
+ * @param documentFileIo чтение и запись файла настроек вне главного потока;
+ * @param ioDispatcher диспетчер сериализации и импорта настроек.
  */
 @HiltViewModel
 class AboutViewModel @Inject constructor(
@@ -37,7 +41,8 @@ class AboutViewModel @Inject constructor(
     private val installedApp: InstalledApp,
     private val backupService: SettingsBackupService,
     private val updateScheduler: UpdateScheduler,
-    @ApplicationContext private val context: Context,
+    private val documentFileIo: DocumentFileIo,
+    @IoDispatcher private val ioDispatcher: CoroutineDispatcher,
 ) : ViewModel() {
 
     private val metered = MutableStateFlow(repository.isNetworkMetered())
@@ -141,15 +146,12 @@ class AboutViewModel @Inject constructor(
      */
     fun exportSettings(uri: Uri) {
         viewModelScope.launch {
-            when (val result = backupService.createJson()) {
+            val result = withContext(ioDispatcher) { backupService.createJson() }
+            when (result) {
                 is SettingsBackupResult.Failure -> _message.value = result.reason
 
                 is SettingsBackupResult.Success -> {
-                    val written = runCatching {
-                        val output = context.contentResolver.openOutputStream(uri)
-                            ?: error("Не удалось открыть файл")
-                        output.use { stream -> stream.write(result.json.toByteArray()) }
-                    }
+                    val written = documentFileIo.writeText(uri, result.json)
                     _message.value = if (written.isSuccess) {
                         "Настройки сохранены"
                     } else {
@@ -168,10 +170,7 @@ class AboutViewModel @Inject constructor(
      */
     fun readSettingsFile(uri: Uri) {
         viewModelScope.launch {
-            val text = runCatching {
-                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                    ?: error("Не удалось открыть файл")
-            }.getOrElse { error ->
+            val text = documentFileIo.readText(uri).getOrElse { error ->
                 Log.e(TAG, "settings read failed", error)
                 _message.value = "Не удалось прочитать файл настроек"
                 return@launch
@@ -185,12 +184,13 @@ class AboutViewModel @Inject constructor(
         val text = _pendingImport.value ?: return
         _pendingImport.value = null
         viewModelScope.launch {
-            when (val result = backupService.importJson(text)) {
+            val result = withContext(ioDispatcher) { backupService.importJson(text) }
+            when (result) {
                 is SettingsImportResult.Failure -> _message.value = result.reason
 
                 SettingsImportResult.Success -> {
                     _message.value = "Настройки восстановлены, каталог обновляется"
-                    runCatching { updateScheduler.syncNow() }
+                    runCatchingCancellable { updateScheduler.syncNow() }
                         .onFailure { error -> Log.e(TAG, "sync after import failed", error) }
                 }
             }

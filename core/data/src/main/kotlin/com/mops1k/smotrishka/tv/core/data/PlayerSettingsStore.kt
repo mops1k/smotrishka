@@ -9,9 +9,8 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import java.time.Instant
-import java.time.ZoneId
 
 /**
  * Настройки воспроизведения, рассчитанные на слабый интернет.
@@ -46,8 +45,8 @@ class PlayerSettingsStore(private val dataStore: DataStore<Preferences>) {
      *
      * У части провайдеров сетка отдаётся в чужом часовом поясе: тогда все передачи сдвинуты
      * одинаково. Сдвиг отдельного канала ([epgShifts]) важнее общего (решение Александра
-     * 09.11.2026). Значение по умолчанию — ноль; пояс устройства учитывается один раз при
-     * старте приложения ([applyAutoEpgShiftOnce]), чтобы не сдвигать сетку молча в тестах.
+     * 09.11.2026). Значение по умолчанию — ноль; авто-подстановка по поясу устройства
+     * удалена, старый авто-сдвиг сбрасывает [EpgTimeMigration].
      */
     val globalEpgShift: Flow<Int> = dataStore.data.map { preferences ->
         (preferences[GLOBAL_EPG_SHIFT_KEY] ?: 0).coerceIn(-MAX_EPG_SHIFT_HOURS, MAX_EPG_SHIFT_HOURS)
@@ -65,26 +64,41 @@ class PlayerSettingsStore(private val dataStore: DataStore<Preferences>) {
     }
 
     /**
-     * Один раз подставляет смещение по поясу устройства.
+     * Нужна ли одноразовая миграция времени EPG.
      *
-     * Провайдеры часто отдают XMLTV без часового пояса, и время читается как UTC: без поправки
-     * все передачи уезжают на смещение пояса (на планшете в Москве — на +3 часа). Поправка
-     * ставится только пока пользователь не задал смещение сам и только один раз — иначе ручной
-     * выбор затирался бы при каждом запуске.
-     *
-     * @param hours смещение по умолчанию, по умолчанию — минус пояс устройства.
+     * @return `true`, если настройки ещё не прошли миграцию текущей семантики времени.
      */
-    suspend fun applyAutoEpgShiftOnce(hours: Int = autoEpgShiftHours()) {
+    internal suspend fun epgTimeMigrationPending(): Boolean =
+        (dataStore.data.first()[EPG_TIME_SEMANTICS_KEY] ?: EPG_TIME_SEMANTICS_OLD_VERSION) <
+            EPG_TIME_SEMANTICS_VERSION
+
+    /**
+     * Подготавливает старые настройки к новой семантике времени EPG.
+     *
+     * Если старая версия применяла авто-сдвиг, общий сдвиг обнуляется: в новой семантике
+     * время без смещения уже читается в поясе устройства. Поканальные ручные сдвиги
+     * сохраняются.
+     */
+    internal suspend fun prepareEpgTimeMigration() {
         dataStore.edit { preferences ->
-            if (preferences[EPG_SHIFT_AUTO_KEY] == true) return@edit
-            preferences[EPG_SHIFT_AUTO_KEY] = true
-            if (preferences[GLOBAL_EPG_SHIFT_KEY] == null) preferences[GLOBAL_EPG_SHIFT_KEY] = hours
+            if (preferences[EPG_SHIFT_AUTO_KEY] == true) {
+                preferences[GLOBAL_EPG_SHIFT_KEY] = 0
+            }
         }
     }
 
-    /** Смещение гида по умолчанию: минус смещение пояса устройства в часах. */
-    private fun autoEpgShiftHours(): Int =
-        -(ZoneId.systemDefault().rules.getOffset(Instant.now()).totalSeconds / 3600)
+    /**
+     * Завершает миграцию времени EPG.
+     *
+     * Снимает устаревший флаг авто-сдвига и запоминает версию семантики, чтобы повторный
+     * запуск не сбрасывал уже загруженный гид и новые ручные настройки.
+     */
+    internal suspend fun completeEpgTimeMigration() {
+        dataStore.edit { preferences ->
+            preferences.remove(EPG_SHIFT_AUTO_KEY)
+            preferences[EPG_TIME_SEMANTICS_KEY] = EPG_TIME_SEMANTICS_VERSION
+        }
+    }
 
     /**
      * Сдвиг времени гида по каналам, в часах.
@@ -577,8 +591,13 @@ class PlayerSettingsStore(private val dataStore: DataStore<Preferences>) {
         private val EPG_SHIFTS_KEY = stringSetPreferencesKey("epg_shifts_by_channel")
         private val GLOBAL_EPG_SHIFT_KEY = intPreferencesKey("epg_global_shift_hours")
 
-        /** Признак, что авто-смещение по поясу уже применялось: второй раз не подставляем. */
+        /** Устаревший признак применённого авто-сдвига: читается только миграцией. */
         private val EPG_SHIFT_AUTO_KEY = booleanPreferencesKey("epg_shift_auto_applied")
+
+        /** Версия семантики времени EPG; отсутствие ключа — старая версия 1. */
+        private val EPG_TIME_SEMANTICS_KEY = intPreferencesKey("epg_time_semantics_version")
+        private const val EPG_TIME_SEMANTICS_OLD_VERSION = 1
+        private const val EPG_TIME_SEMANTICS_VERSION = 2
         private val QUALITY_KEY = stringPreferencesKey("player_video_quality")
         private val RECOVERY_DELAY_KEY = intPreferencesKey("player_recovery_max_delay_seconds")
         private val EPG_WINDOW_KEY = intPreferencesKey("epg_window_hours")

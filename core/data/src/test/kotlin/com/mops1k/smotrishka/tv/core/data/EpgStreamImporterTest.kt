@@ -202,7 +202,7 @@ class EpgStreamImporterTest {
     }
 
     @Test
-    fun `режим замены стирает прежнюю программу провайдера`() = runTest {
+    fun `режим провайдера стирает прежнюю программу и старый канал`() = runTest {
         // Программа прошлого обновления: при замене она должна исчезнуть, а не смешаться с новой.
         store.replace(
             Epg(
@@ -235,7 +235,7 @@ class EpgStreamImporterTest {
             backHours = 24,
             forwardHours = 48,
             catalogChannels = listOf(channel(id = "1", name = "Первый", epgId = "9052")),
-            replace = true,
+            provider = true,
         )
 
         assertThat(result).isEqualTo(EpgStreamResult.Success(1))
@@ -247,8 +247,9 @@ class EpgStreamImporterTest {
     }
 
     @Test
-    fun `без замены прежняя программа остаётся`() = runTest {
-        store.replace(
+    fun `пользовательский гид дополняет программу и не стирает прежнюю`() = runTest {
+        // Пользовательский гид хранит свои передачи как дополнение к провайдерскому.
+        store.merge(
             Epg(
                 channels = listOf(EpgChannel(id = "old", displayName = "Старый канал")),
                 programmes = listOf(
@@ -283,5 +284,104 @@ class EpgStreamImporterTest {
 
         // Пользовательские гиды дополняют программу, поэтому без замены старое остаётся.
         assertThat(store.epgChannels().map { it.id }).containsExactly("old", "9052")
+    }
+
+    @Test
+    fun `провайдерский гид заменяет название и убирает устаревшую передачу`() = runTest {
+        val start = Instant.parse("2026-11-02T12:00:00Z")
+        val end = Instant.parse("2026-11-02T13:00:00Z")
+        store.replace(
+            Epg(
+                channels = listOf(EpgChannel(id = "9052", displayName = "Первый")),
+                programmes = listOf(
+                    Programme(channelId = "9052", title = "Старое название", start = start, end = end),
+                    Programme(
+                        channelId = "9052",
+                        title = "Устаревшая",
+                        start = start.minusSeconds(2 * 3600),
+                        end = start.minusSeconds(3600),
+                    ),
+                ),
+            ),
+        )
+        server.enqueue(
+            MockResponse().setBody(
+                gzip(
+                    guide(
+                        channels = listOf(
+                            """<channel id="9052"><display-name>Первый</display-name></channel>""",
+                        ),
+                        programmes = listOf(
+                            """<programme start="20261102120000 +0000" stop="20261102130000 +0000" channel="9052"><title>Новости</title></programme>""",
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val result = importer.import(
+            url = server.url("/epg.xml.gz").toString(),
+            backHours = 24,
+            forwardHours = 48,
+            catalogChannels = listOf(channel(id = "1", name = "Первый", epgId = "9052")),
+            provider = true,
+        )
+
+        assertThat(result).isInstanceOf(EpgStreamResult.Success::class.java)
+        val programmes = store.programmes(
+            channelId = "9052",
+            from = start.minusSeconds(86_400),
+            to = start.plusSeconds(86_400),
+        )
+        assertThat(programmes.map { it.title }).containsExactly("Новости")
+    }
+
+    @Test
+    fun `провайдерский гид сохраняет передачи пользовательского гида`() = runTest {
+        store.merge(
+            Epg(
+                channels = listOf(EpgChannel(id = "user", displayName = "Пользовательский")),
+                programmes = listOf(
+                    Programme(
+                        channelId = "user",
+                        title = "Пользовательская",
+                        start = clock.instant().minusSeconds(5 * 3600),
+                        end = clock.instant().minusSeconds(4 * 3600),
+                    ),
+                ),
+            ),
+        )
+        server.enqueue(
+            MockResponse().setBody(
+                gzip(
+                    guide(
+                        channels = listOf(
+                            """<channel id="9052"><display-name>Первый</display-name></channel>""",
+                        ),
+                        programmes = listOf(
+                            """<programme start="20261102120000 +0000" stop="20261102130000 +0000" channel="9052"><title>Новости</title></programme>""",
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val result = importer.import(
+            url = server.url("/epg.xml.gz").toString(),
+            backHours = 24,
+            forwardHours = 48,
+            catalogChannels = listOf(channel(id = "1", name = "Первый", epgId = "9052")),
+            provider = true,
+        )
+
+        assertThat(result).isInstanceOf(EpgStreamResult.Success::class.java)
+        assertThat(
+            store.programmes(
+                channelId = "user",
+                from = clock.instant().minusSeconds(6 * 3600),
+                to = clock.instant().plusSeconds(3600),
+            ).map { it.title },
+        ).containsExactly("Пользовательская")
+        assertThat(store.epgChannels().map { it.id }).containsExactly("user", "9052")
     }
 }

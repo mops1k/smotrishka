@@ -37,6 +37,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mops1k.smotrishka.tv.core.designsystem.component.tvFocusableRing
 import com.mops1k.smotrishka.tv.core.model.ChannelId
 import kotlinx.coroutines.delay
 import java.time.Instant
@@ -83,12 +84,7 @@ fun ProgrammeScreen(
             ) {
                 Text(text = current.reason, style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(12.dp))
-                Text(
-                    text = "← Назад",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.clickable { onBack() }.focusable().padding(vertical = 8.dp),
-                )
+                ProgrammeBackButton(onBack)
             }
 
             is ProgrammeUiState.Content -> Column(
@@ -98,12 +94,7 @@ fun ProgrammeScreen(
                     .padding(horizontal = 16.dp, vertical = 8.dp),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "← Назад",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.clickable { onBack() }.focusable().padding(8.dp),
-                    )
+                    ProgrammeBackButton(onBack)
                     Spacer(Modifier.width(8.dp))
                     Text(
                         text = current.channelName,
@@ -155,6 +146,27 @@ fun ProgrammeScreen(
 }
 
 /**
+ * Кнопка «Назад» с видимой рамкой фокуса: с пульта видно, что она выбрана.
+ *
+ * @param onBack вернуть на главный экран.
+ */
+@Composable
+private fun ProgrammeBackButton(onBack: () -> Unit) {
+    val shape = RoundedCornerShape(8.dp)
+    Text(
+        text = "← Назад",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier
+            .tvFocusableRing(shape = shape)
+            .clip(shape)
+            .clickable { onBack() }
+            .focusable()
+            .padding(8.dp),
+    )
+}
+
+/**
  * Строка передачи: время слева, название справа.
  *
  * @param item передача;
@@ -173,11 +185,13 @@ private fun ProgrammeRow(item: ProgrammeUi, onClick: () -> Unit) {
         item.isPast -> MaterialTheme.colorScheme.onSurfaceVariant
         else -> MaterialTheme.colorScheme.onSurface
     }
+    val shape = RoundedCornerShape(6.dp)
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(6.dp))
+            .tvFocusableRing(shape = shape, enabled = item.inArchive)
+            .clip(shape)
             .background(background)
             .clickable(enabled = item.inArchive) { onClick() }
             .padding(horizontal = 8.dp, vertical = 10.dp),

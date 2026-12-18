@@ -41,7 +41,6 @@ import androidx.lifecycle.compose.currentStateAsState
 import com.mops1k.smotrishka.tv.core.designsystem.theme.TvColors
 import com.mops1k.smotrishka.tv.core.data.SearchHitKind
 import com.mops1k.smotrishka.tv.core.model.ChannelId
-import com.mops1k.smotrishka.tv.ui.SearchShortcut
 import com.mops1k.smotrishka.tv.ui.common.LocalToastController
 import com.mops1k.smotrishka.tv.ui.common.TextFormat
 import com.mops1k.smotrishka.tv.ui.common.rememberDeviceProfile
@@ -78,6 +77,8 @@ import java.time.ZoneId
  * @param onOpenSettings открыть настройки;
  * @param onOpenAbout открыть «О приложении»;
  * @param onOpenMediateka открыть медиатеку;
+ * @param searchRequested запрос открыть поиск с пульта (обработан навигацией);
+ * @param onSearchRequestHandled запрос поиска обработан;
  * @param viewModel экранная модель.
  */
 @Composable
@@ -91,6 +92,8 @@ fun HomeScreen(
     // Раздел, в который нужно перейти по запросу из меню другого экрана.
     requestedSection: String? = null,
     onSectionRequestHandled: () -> Unit = {},
+    searchRequested: Boolean = false,
+    onSearchRequestHandled: () -> Unit = {},
     viewModel: HomeViewModel = hiltViewModel(),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -156,10 +159,13 @@ fun HomeScreen(
 
     var searchOpen by remember { mutableStateOf(false) }
 
-    // Кнопка «Поиск» на пульте открывает ту же строку поиска, что и кнопка на экране
-    // (замечание Александра 09.11.2026).
-    LaunchedEffect(Unit) {
-        SearchShortcut.requests.collect { searchOpen = true }
+    // Кнопка «Поиск» на пульте приходит из навигации той же строкой поиска, что и кнопка
+    // на экране (замечание Александра 09.11.2026).
+    LaunchedEffect(searchRequested) {
+        if (searchRequested) {
+            searchOpen = true
+            onSearchRequestHandled()
+        }
     }
     // Окно «Архив» для каналов без программы передач, но с архивом.
     var archivePickerOpen by remember { mutableStateOf(false) }

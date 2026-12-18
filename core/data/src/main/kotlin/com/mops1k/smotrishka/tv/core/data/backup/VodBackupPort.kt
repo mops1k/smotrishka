@@ -14,15 +14,17 @@ interface VodBackupPort {
     /**
      * Восстанавливает медиатеку из файла.
      *
-     * @param vod секция из файла настроек.
+     * @param vod секция из файла настроек;
+     * @return успех либо причина, по которой портал не принял подключение.
      */
-    suspend fun restore(vod: SettingsBackup.Vod)
+    suspend fun restore(vod: SettingsBackup.Vod): SettingsImportResult
 
     /** Заглушка для случаев, когда медиатека не собрана (тесты инфраструктуры каналов). */
     object None : VodBackupPort {
 
         override suspend fun read(): SettingsBackup.Vod? = null
 
-        override suspend fun restore(vod: SettingsBackup.Vod) = Unit
+        override suspend fun restore(vod: SettingsBackup.Vod): SettingsImportResult =
+            SettingsImportResult.Success
     }
 }

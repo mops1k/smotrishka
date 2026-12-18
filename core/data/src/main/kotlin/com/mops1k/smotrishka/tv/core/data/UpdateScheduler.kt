@@ -64,6 +64,18 @@ class UpdateScheduler(private val workManager: WorkManager) {
         )
     }
 
+    /**
+     * Отменяет отложенные разовые обновления перед ручной сменой источника или каталога.
+     *
+     * Иначе поставленный при старте `syncNow` или обновление гида могли бы выполниться после
+     * онбординга и заменить уже новые данные старым источником. Периодическое обновление
+     * остаётся запланированным.
+     */
+    fun cancelPendingRefresh() {
+        workManager.cancelUniqueWork(ONE_SHOT_NAME)
+        workManager.cancelUniqueWork(GUIDE_REFRESH_NAME)
+    }
+
     private fun networkConstraints(): Constraints =
         Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)

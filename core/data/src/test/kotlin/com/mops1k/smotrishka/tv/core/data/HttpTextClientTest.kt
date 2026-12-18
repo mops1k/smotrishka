@@ -85,6 +85,16 @@ class HttpTextClientTest {
     }
 
     @Test
+    fun `ответ больше лимита отклоняется с понятной причиной`() = runTest {
+        server.enqueue(MockResponse().setBody("x".repeat(200)))
+        val limited = HttpTextClient(OkHttpClient(), maxResponseBytes = 64)
+
+        val result = limited.fetch(server.url("/list.m3u").toString())
+
+        assertThat(result).isEqualTo(HttpTextResult.TooLarge(64))
+    }
+
+    @Test
     fun `недоступный сервер даёт сетевую ошибку`() = runTest {
         val url = server.url("/list.m3u").toString()
         server.shutdown()

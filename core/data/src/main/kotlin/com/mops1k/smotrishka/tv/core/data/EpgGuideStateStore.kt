@@ -40,6 +40,27 @@ class EpgGuideStateStore(private val dataStore: DataStore<Preferences>) {
         }
     }
 
+    /**
+     * Забывает отметки всех гидов.
+     *
+     * Нужно при смене семантики времени EPG: следующий проход должен перекачать гиды,
+     * а не пропустить их как недавно загруженные.
+     */
+    suspend fun clear() {
+        dataStore.edit { preferences ->
+            preferences.asMap().keys
+                .filter { it.name.startsWith(KEY_PREFIX) }
+                .forEach { key ->
+                    @Suppress("UNCHECKED_CAST")
+                    preferences.remove(key as Preferences.Key<String>)
+                }
+        }
+    }
+
     private fun key(guideName: String) =
-        stringPreferencesKey("epg:guide:$guideName:fetchedAt")
+        stringPreferencesKey("$KEY_PREFIX$guideName:fetchedAt")
+
+    private companion object {
+        const val KEY_PREFIX = "epg:guide:"
+    }
 }

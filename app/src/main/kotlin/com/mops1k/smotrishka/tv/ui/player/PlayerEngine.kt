@@ -12,6 +12,7 @@ import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.util.EventLogger
 import com.mops1k.smotrishka.tv.core.data.VideoQuality
+import com.mops1k.smotrishka.tv.core.model.StreamHeaders
 
 /**
  * Единственное место, где создаётся ExoPlayer: им пользуются живой плеер каналов и VOD-плеер
@@ -34,7 +35,8 @@ object PlayerEngine {
      * @param buffer параметры буфера из настроек;
      * @param quality ограничение качества из настроек;
      * @param live живой поток (`true`) или запись с позицией (`false`);
-     * @param startPositionMs стартовая позиция для записи.
+     * @param startPositionMs стартовая позиция для записи;
+     * @param headers заголовки, с которыми провайдер разрешает забирать поток.
      */
     @OptIn(UnstableApi::class)
     fun build(
@@ -44,8 +46,12 @@ object PlayerEngine {
         quality: VideoQuality = VideoQuality.AUTO,
         live: Boolean = true,
         startPositionMs: Long = 0L,
+        headers: StreamHeaders? = null,
     ): ExoPlayer {
-        val dataSourceFactory = OkHttpDataSource.Factory(PlayerHttp.client)
+        val dataSourceFactory = OkHttpDataSource.Factory(PlayerHttp.client).apply {
+            val requestHeaders = PlayerHttp.requestHeaders(headers)
+            if (requestHeaders.isNotEmpty()) setDefaultRequestProperties(requestHeaders)
+        }
 
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE)
             as? android.app.ActivityManager
