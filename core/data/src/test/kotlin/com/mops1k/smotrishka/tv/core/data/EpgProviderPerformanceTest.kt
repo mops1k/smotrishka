@@ -26,7 +26,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
 import java.time.Instant
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executor
 
 /**
@@ -49,7 +49,9 @@ class EpgProviderPerformanceTest {
     private lateinit var settingsScope: CoroutineScope
     private lateinit var provider: EpgProvider
 
-    private val executed = Collections.synchronizedList(mutableListOf<ExecutedQuery>())
+    // Журнал наполняется из Room QueryCallback и читается в проверках: CopyOnWriteArrayList
+    // безопасен при итерации во время записи, иначе возможен ConcurrentModificationException.
+    private val executed = CopyOnWriteArrayList<ExecutedQuery>()
     private val now: Instant = Instant.parse("2026-11-09T20:00:00Z")
 
     @Before
@@ -62,7 +64,13 @@ class EpgProviderPerformanceTest {
                 executed += ExecutedQuery(sql = sql, bindArgs = bindArgs.toList())
             },
             Executor { command -> command.run() },
-        ).build()
+        )
+            // Запросы и транзакции идут в потоке теста: журнал запросов не дозаписывается
+            // параллельно с проверками.
+            .allowMainThreadQueries()
+            .setQueryExecutor { command -> command.run() }
+            .setTransactionExecutor { command -> command.run() }
+            .build()
         store = EpgStore(database)
         settingsScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
         settingsStore = PlayerSettingsStore(

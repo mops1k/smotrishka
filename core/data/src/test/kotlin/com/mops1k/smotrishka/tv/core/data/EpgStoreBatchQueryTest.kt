@@ -15,7 +15,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.time.Instant
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executor
 
 /**
@@ -30,7 +30,9 @@ class EpgStoreBatchQueryTest {
 
     private lateinit var database: SmotrishkaDatabase
     private lateinit var store: EpgStore
-    private val executed = Collections.synchronizedList(mutableListOf<ExecutedQuery>())
+    // Журнал наполняется из Room QueryCallback и читается в проверках: CopyOnWriteArrayList
+    // безопасен при итерации во время записи, иначе возможен ConcurrentModificationException.
+    private val executed = CopyOnWriteArrayList<ExecutedQuery>()
     private val now: Instant = Instant.parse("2026-11-02T20:00:00Z")
 
     @Before
@@ -43,7 +45,13 @@ class EpgStoreBatchQueryTest {
                 executed += ExecutedQuery(sql = sql, bindArgs = bindArgs.toList())
             },
             Executor { command -> command.run() },
-        ).build()
+        )
+            // Запросы и транзакции идут в потоке теста: журнал запросов не дозаписывается
+            // параллельно с проверками.
+            .allowMainThreadQueries()
+            .setQueryExecutor { command -> command.run() }
+            .setTransactionExecutor { command -> command.run() }
+            .build()
         store = EpgStore(database)
     }
 
